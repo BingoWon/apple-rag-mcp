@@ -50,7 +50,9 @@ const ZENMUX = {
 	key: "ZENMUX_API_KEY",
 	endpoint: "https://zenmux.ai/api/v1/systemone",
 } as const;
-const MICROSOFT_ROUTE = [{ ...ZENMUX, model: MICROSOFT_DECISION_MODEL }] as const;
+const MICROSOFT_PROVIDER = { ...ZENMUX, model: MICROSOFT_DECISION_MODEL } as const;
+const MICROSOFT_ROUTE = [MICROSOFT_PROVIDER] as const;
+const MICROSOFT_DECISION_COUNTRIES = new Set(["CN", "BY"]);
 const JEV_PROVIDERS = [
 	{
 		name: "typesafe",
@@ -129,11 +131,15 @@ export class RerankerService {
 			ids = modelResponseIds(response);
 		};
 		let payload: ReturnType<RerankerService["buildDecisionPayload"]> | undefined;
-		const mainland = this.visitorCountry === "CN";
-		const family = mainland ? "Microsoft Decision" : "Jev";
-		for (const provider of mainland ? MICROSOFT_ROUTE : JEV_PROVIDERS) {
+		const country = this.visitorCountry?.toUpperCase();
+		const regionDirect = country !== undefined && MICROSOFT_DECISION_COUNTRIES.has(country);
+		const family = regionDirect ? "Microsoft Decision" : "Jev";
+		const queue: DecisionProvider[] = regionDirect ? [...MICROSOFT_ROUTE] : [...JEV_PROVIDERS];
+		let regionDenied = false;
+		for (let index = 0; index < queue.length; index++) {
+			const provider = queue[index];
 			const key = this.env[provider.key];
-			if (!mainland && provider.name === "zenmux" && !key) continue;
+			if (!regionDirect && provider.name === "zenmux" && !key) continue;
 			ids = "";
 			try {
 				if (!key) throw new ModelRequestError(`${provider.key} is not configured`, false);
@@ -142,14 +148,14 @@ export class RerankerService {
 				signal?.throwIfAborted();
 				const ranked = this.processResponse(response, input);
 				const primary = failures[0];
-				if (primary) {
+				if (primary && !regionDenied) {
 					this.reportFailure(
 						`rerank:jev:${this.signature(primary.error)}:zenmux`,
 						`TypeSafe: ${primary.error.message} ${primary.ids}\nRanking: ZenMux ${response.model} ${ids}`,
 					);
 				}
 				logger.info(
-					`[RERANK] provider=${provider.name} model=${response.model} candidates=${input.documents.length} elapsed_ms=${Date.now() - started}`,
+					`[RERANK] provider=${provider.name} model=${response.model}${regionDenied ? " reason=region_denied" : ""} candidates=${input.documents.length} elapsed_ms=${Date.now() - started}`,
 				);
 				return ranked;
 			} catch (error) {
@@ -157,7 +163,11 @@ export class RerankerService {
 				const failure = this.safeError(error);
 				failures.push({ provider: provider.name, error: failure, ids });
 				logger.warn(`[RERANK] ${provider.name} ${family}: ${failure.message} ${ids}`);
-				if (error instanceof JevRegionDenied) break;
+				if (error instanceof JevRegionDenied) {
+					regionDenied = true;
+					// Skip ZenMux Jev (same upstream region denial) and recover via Microsoft Decision.
+					queue.splice(index + 1, queue.length - (index + 1), MICROSOFT_PROVIDER);
+				}
 			}
 		}
 
