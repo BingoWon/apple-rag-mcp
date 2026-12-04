@@ -2,6 +2,7 @@ import type postgres from "postgres";
 import type { DocSweepSource } from "../../shared/doc-updates.js";
 import { readCorpusStats } from "../shared/corpus-stats.js";
 import {
+	isPreExecutionConnectError,
 	isTransientPostgresConnectionError,
 	retryTransientPostgres,
 } from "../shared/postgres-retry.js";
@@ -40,6 +41,7 @@ class PostgreSQLManager {
 		stage: string,
 		operation: (sql: postgres.Sql) => Promise<T>,
 		shouldRetry = isTransientPostgresConnectionError,
+		retryOptions: { maxAttempts?: number; baseDelayMs?: number } = {},
 	): Promise<T> {
 		try {
 			return await retryTransientPostgres(
@@ -56,6 +58,8 @@ class PostgreSQLManager {
 					}
 				},
 				{
+					maxAttempts: retryOptions.maxAttempts ?? 4,
+					baseDelayMs: retryOptions.baseDelayMs ?? 500,
 					shouldRetry,
 					onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
 						logger.warn(
@@ -70,6 +74,17 @@ class PostgreSQLManager {
 				{ cause: error },
 			);
 		}
+	}
+
+	async verifyConnection(): Promise<void> {
+		await this.withRetry(
+			"connectivity check",
+			async (sql) => {
+				await sql`SELECT 1`;
+			},
+			isTransientPostgresConnectionError,
+			{ maxAttempts: 4, baseDelayMs: 500 },
+		);
 	}
 
 	// biome-ignore lint/suspicious/noExplicitAny: postgres.js TransactionSql generic type mismatch
@@ -141,14 +156,18 @@ class PostgreSQLManager {
 	}
 
 	async getBatchRecords(batchSize: number, ids?: string[]): Promise<DatabaseRecord[]> {
-		if (ids)
-			return this.sql<DatabaseRecord[]>`
+		return this.withRetry(
+			"batch claim",
+			(sql) => {
+				if (ids) {
+					return sql<DatabaseRecord[]>`
             WITH targets AS (SELECT id FROM pages WHERE id=ANY(${ids}::uuid[]) AND url LIKE 'https://developer.apple.com/%' ORDER BY id FOR UPDATE)
             UPDATE pages SET collect_count=collect_count+1 WHERE id IN (SELECT id FROM targets)
             RETURNING id,url,title,content,http_etag,collect_count,created_at,updated_at`;
-		// Atomic operation: SELECT records with minimum collect_count and UPDATE them
-		// This ensures different workers get different records by always taking the minimum collect_count
-		return this.sql<DatabaseRecord[]>`
+				}
+				// Atomic operation: SELECT records with minimum collect_count and UPDATE them
+				// This ensures different workers get different records by always taking the minimum collect_count
+				return sql<DatabaseRecord[]>`
       WITH min_count_records AS (
         SELECT id FROM pages
         WHERE url LIKE 'https://developer.apple.com/%'
@@ -169,6 +188,10 @@ class PostgreSQLManager {
       WHERE id IN (SELECT id FROM min_count_records)
       RETURNING id, url, title, content, http_etag, collect_count, created_at, updated_at
     `;
+			},
+			// Safe against double-claiming: only retry when TCP connect failed before PG saw the query.
+			isPreExecutionConnectError,
+		);
 	}
 
 	async getRadarBatchRecords(batchSize: number): Promise<DatabaseRecord[]> {
@@ -194,6 +217,8 @@ class PostgreSQLManager {
         WHERE id IN (SELECT id FROM radar_targets)
         RETURNING id, url, title, content, http_etag, collect_count, created_at, updated_at
       `,
+			// Safe against double-claiming: only retry when TCP connect failed before PG saw the query.
+			isPreExecutionConnectError,
 		);
 	}
 

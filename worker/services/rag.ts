@@ -65,6 +65,7 @@ export class RAGService {
 			trace.country,
 		);
 		let result: RAGResult | undefined;
+		let fatalError: unknown;
 		try {
 			const search = await new SearchEngine(this.database, embedding, reranker).search(
 				trimmedQuery,
@@ -86,6 +87,9 @@ export class RAGService {
 				processing_time_ms: elapsed,
 			};
 			return result;
+		} catch (error) {
+			fatalError = error;
+			throw error;
 		} finally {
 			this.ctx.waitUntil(usage.flush());
 			if (!signal?.aborted)
@@ -94,6 +98,7 @@ export class RAGService {
 					attempts,
 					ranking,
 					result,
+					fatalError,
 					Date.now() - (request.startedAt ?? startTime),
 				);
 		}
@@ -104,11 +109,12 @@ export class RAGService {
 		attempts: EmbeddingAttempt[],
 		ranking: { key: string; message: string } | undefined,
 		result: RAGResult | undefined,
+		fatalError: unknown,
 		elapsedMs: number,
 	) {
 		const embeddingIssue =
 			!attempts.length || attempts.some((attempt) => attempt.outcome !== "success");
-		if (!embeddingIssue && !ranking) return;
+		if (!embeddingIssue && !ranking && result) return;
 		let status = "Search completed";
 		if (!result) status = "Search failed";
 		else if (result.degradations.includes("SEMANTIC_UNAVAILABLE")) status = "Keyword-only search";
@@ -122,8 +128,18 @@ export class RAGService {
 			);
 			lines.push(`Embedding: ${steps.join(" → ") || "no provider configured"}`);
 		}
+		if (!result && fatalError) {
+			const detail =
+				fatalError instanceof AggregateError && fatalError.errors.length > 0
+					? fatalError.errors.map((e) => (e instanceof Error ? e.message : String(e))).join(" | ")
+					: fatalError instanceof Error
+						? fatalError.message
+						: String(fatalError);
+			lines.push(`Failure: ${detail.slice(0, 400)}`);
+		}
 		if (ranking) lines.push(ranking.message);
-		const key = embeddingIssue ? null : `${ranking?.key ?? "search"}:${status}`;
+		const dbAlertKey = !result && !embeddingIssue ? "database:search_failed" : null;
+		const key = embeddingIssue ? null : `${ranking?.key ?? dbAlertKey ?? "search"}:${status}`;
 		this.reportFailure(key, lines.join("\n"), trace);
 	}
 

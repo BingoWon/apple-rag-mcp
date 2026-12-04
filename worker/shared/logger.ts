@@ -1,6 +1,17 @@
 import { sendTelegram } from "./telegram.js";
 
 let globalAlertUrl: string | undefined;
+const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const recentAlerts = new Map<string, number>();
+
+function alertSignature(prefix: string, msg: string): string {
+	const normalized = msg
+		.slice(0, 160)
+		.replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "<id>")
+		.replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{8,}\b/gi, "<id>")
+		.replace(/\d+/g, "<n>");
+	return `${prefix}:${normalized}`;
+}
 
 export function setGlobalAlertUrl(url: string | undefined): void {
 	globalAlertUrl = url;
@@ -29,9 +40,21 @@ export class Logger {
 	async error(msg: string): Promise<void> {
 		console.error(msg);
 		const target = this.alertUrl ?? globalAlertUrl;
-		if (target) {
-			await sendTelegram(target, `${this.prefix} ${msg}`);
+		if (!target) return;
+
+		const now = Date.now();
+		const key = `${target}:${alertSignature(this.prefix, msg)}`;
+		if (now - (recentAlerts.get(key) ?? -Infinity) < ALERT_COOLDOWN_MS) {
+			return;
 		}
+		for (const [oldKey, timestamp] of recentAlerts) {
+			if (now - timestamp >= ALERT_COOLDOWN_MS) recentAlerts.delete(oldKey);
+		}
+		if (recentAlerts.size >= 128) recentAlerts.delete(recentAlerts.keys().next().value!);
+		recentAlerts.set(key, now);
+
+		const delivered = await sendTelegram(target, `${this.prefix} ${msg}`);
+		if (!delivered && recentAlerts.get(key) === now) recentAlerts.delete(key);
 	}
 }
 

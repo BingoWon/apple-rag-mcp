@@ -28,7 +28,7 @@ function createPgClient(env: Env) {
 		ssl: env.RAG_DB_SSLMODE !== "disable",
 		max: 1,
 		idle_timeout: 10,
-		connect_timeout: 10,
+		connect_timeout: 5,
 		prepare: false,
 		connection: {
 			application_name: "apple-rag-updates",
@@ -52,6 +52,8 @@ function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
+const STALE_EDGE_TTL = 7200;
+
 async function withEdgeCache(
 	requestUrl: string,
 	ttlSeconds: number,
@@ -60,6 +62,10 @@ async function withEdgeCache(
 ): Promise<Response> {
 	const cache = typeof caches !== "undefined" ? caches.default : null;
 	const cacheKey = new Request(requestUrl, { method: "GET" });
+	const staleUrl = new URL(requestUrl);
+	staleUrl.searchParams.set("__stale", "1");
+	const staleKey = new Request(staleUrl.toString(), { method: "GET" });
+
 	if (cache) {
 		const hit = await cache.match(cacheKey);
 		if (hit) return hit;
@@ -67,6 +73,19 @@ async function withEdgeCache(
 	const response = await producer();
 	if (cache && response.ok && ttlSeconds > 0) {
 		waitUntil(cache.put(cacheKey, response.clone()));
+		const staleCopy = new Response(response.clone().body, response);
+		staleCopy.headers.set("Cache-Control", `public, max-age=${STALE_EDGE_TTL}`);
+		waitUntil(cache.put(staleKey, staleCopy));
+		return response;
+	}
+	if (cache && response.status >= 500) {
+		const stale = await cache.match(staleKey);
+		if (stale) {
+			const fallback = new Response(stale.body, stale);
+			fallback.headers.set("X-Cache-Stale", "1");
+			fallback.headers.set("Cache-Control", "public, max-age=60, stale-if-error=3600");
+			return fallback;
+		}
 	}
 	return response;
 }

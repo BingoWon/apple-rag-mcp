@@ -11,6 +11,7 @@ import { SITE_ORIGIN } from "../../shared/site.js";
 import { submitIndexNow } from "../indexnow.js";
 import { frameworkSlug } from "../seo-pages.js";
 import { logger } from "../shared/logger.js";
+import { isTransientPostgresConnectionError } from "../shared/postgres-retry.js";
 import type { Env } from "../shared/types.js";
 
 const DAILY_FREE_NEURON_LIMIT = 8_000;
@@ -347,7 +348,7 @@ function createPgClient(env: Env) {
 		ssl: env.RAG_DB_SSLMODE !== "disable",
 		max: 1,
 		idle_timeout: 10,
-		connect_timeout: 20,
+		connect_timeout: 10,
 		prepare: false,
 		connection: {
 			application_name: "apple-rag-digest",
@@ -700,6 +701,14 @@ export async function runScheduledDigests(env: Env, scheduledTime: number): Prom
 		`;
 		hasDaily = existing.some((r) => r.period_type === "daily");
 		hasWeekly = existing.some((r) => r.period_type === "weekly");
+	} catch (error) {
+		if (isTransientPostgresConnectionError(error)) {
+			logger.warn(
+				`Scheduled digest check skipped (PostgreSQL unreachable): ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return;
+		}
+		throw error;
 	} finally {
 		await sql.end().catch(() => {});
 	}

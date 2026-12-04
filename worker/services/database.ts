@@ -6,7 +6,10 @@ import postgres from "postgres";
 import type { BrowseInput } from "../../shared/browse.js";
 import type { AppConfig, SearchOptions, SearchResult } from "../services/types.js";
 import { logger } from "../shared/logger.js";
-import { isTransientPostgresConnectionError } from "../shared/postgres-retry.js";
+import {
+	isConnectTimeoutError,
+	isTransientPostgresConnectionError,
+} from "../shared/postgres-retry.js";
 import { browseCatalog, type CatalogPage } from "./catalog.js";
 import type { StoredWebPage } from "./page-reader.js";
 
@@ -27,7 +30,7 @@ export class DatabaseService {
 			ssl: this.config.RAG_DB_SSLMODE !== "disable",
 			max: 2,
 			idle_timeout: 30,
-			connect_timeout: 10,
+			connect_timeout: 5,
 			max_lifetime: 60 * 30,
 			prepare: false,
 			connection: {
@@ -60,16 +63,25 @@ export class DatabaseService {
 	private async withReconnect<T>(
 		operation: (sql: ReturnType<typeof postgres>) => Promise<T>,
 	): Promise<T> {
-		const current = this.sql;
-		try {
-			return await operation(current);
-		} catch (error) {
-			if (!isTransientPostgresConnectionError(error)) throw error;
+		let current = this.sql;
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			try {
+				return await operation(current);
+			} catch (error) {
+				if (!isTransientPostgresConnectionError(error)) throw error;
+				// Hard connect timeouts already waited 5s; allow 1 fast retry (~10.3s total) instead of hanging 20s+.
+				const maxAttempts = isConnectTimeoutError(error) ? 2 : 3;
+				if (attempt >= maxAttempts) throw error;
 
-			logger.warn(`PostgreSQL connection reset, rebuilding pool: ${String(error)}`);
-			const next = await this.rebuildClient(current);
-			return operation(next);
+				const delayMs = attempt === 1 ? 200 : 600;
+				logger.warn(
+					`PostgreSQL connection error (attempt ${attempt}/${maxAttempts}), rebuilding pool in ${delayMs}ms: ${String(error)}`,
+				);
+				await new Promise((resolve) => setTimeout(resolve, delayMs));
+				current = await this.rebuildClient(current);
+			}
 		}
+		throw new Error("PostgreSQL reconnect loop exited unexpectedly");
 	}
 
 	/**
@@ -102,10 +114,10 @@ export class DatabaseService {
 				total_chunks: row.total_chunks as number,
 			}));
 		} catch (error) {
-			logger.error(
+			logger.warn(
 				`Database semantic search failed (operation: semantic_search, embeddingDimensions: ${queryEmbedding.length}, resultCount: ${resultCount}): ${String(error)}`,
 			);
-			throw new Error(`Vector search failed: ${error}`);
+			throw new Error(`Vector search failed: ${error}`, { cause: error });
 		}
 	}
 
@@ -150,10 +162,10 @@ export class DatabaseService {
 				total_chunks: row.total_chunks as number,
 			}));
 		} catch (error) {
-			logger.error(
+			logger.warn(
 				`Database keyword search failed (operation: keyword_search, query: ${query.substring(0, 50)}, resultCount: ${resultCount}): ${String(error)}`,
 			);
-			throw new Error(`Keyword search failed: ${error}`);
+			throw new Error(`Keyword search failed: ${error}`, { cause: error });
 		}
 	}
 
