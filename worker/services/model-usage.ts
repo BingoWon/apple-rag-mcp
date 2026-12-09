@@ -13,6 +13,8 @@ export interface EmbeddingAttempt {
 		| "invalid_response"
 		| "network_error";
 	http_status?: number;
+	/** Compact, redacted upstream error reason (logged/alerted in memory, not persisted to D1). */
+	detail?: string;
 }
 
 export interface ModelUsageEvent {

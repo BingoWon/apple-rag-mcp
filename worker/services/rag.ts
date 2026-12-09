@@ -122,10 +122,11 @@ export class RAGService {
 		else if (embeddingIssue) status = "Search completed after embedding recovery";
 		const lines = [`${status}: results=${result?.count ?? 0}, elapsed_ms=${elapsedMs}`];
 		if (embeddingIssue) {
-			const steps = attempts.map(
-				(a) =>
-					`#${a.attempt} ${a.provider} ${a.http_status ? `HTTP ${a.http_status}` : a.outcome} (${a.elapsed_ms}ms)`,
-			);
+			const steps = attempts.map((a) => {
+				const statusText = a.http_status ? `HTTP ${a.http_status}` : a.outcome;
+				const detail = a.detail ? ` [${a.detail}]` : "";
+				return `#${a.attempt} ${a.provider} ${statusText} (${a.elapsed_ms}ms)${detail}`;
+			});
 			lines.push(`Embedding: ${steps.join(" → ") || "no provider configured"}`);
 		}
 		if (!result && fatalError) {
@@ -139,7 +140,15 @@ export class RAGService {
 		}
 		if (ranking) lines.push(ranking.message);
 		const dbAlertKey = !result && !embeddingIssue ? "database:search_failed" : null;
-		const key = embeddingIssue ? null : `${ranking?.key ?? dbAlertKey ?? "search"}:${status}`;
+		const embeddingAlertKey = embeddingIssue
+			? `embedding:${
+					attempts
+						.filter((a) => a.outcome !== "success")
+						.map((a) => `${a.provider}:${a.http_status ?? a.outcome}`)
+						.join(",") || "none"
+				}:${result ? (result.count > 0 ? "hits" : "empty") : "failed"}`
+			: null;
+		const key = `${ranking?.key ?? embeddingAlertKey ?? dbAlertKey ?? "search"}:${status}`;
 		this.reportFailure(key, lines.join("\n"), trace);
 	}
 
