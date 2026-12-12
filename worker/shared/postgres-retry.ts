@@ -25,7 +25,6 @@ const PRE_EXECUTION_CONNECT_CODES = new Set([
 	"57P03",
 	"CONNECT_TIMEOUT",
 	"ECONNREFUSED",
-	"ETIMEDOUT",
 ]);
 
 const CONNECT_TIMEOUT_CODES = new Set(["CONNECT_TIMEOUT", "ETIMEDOUT"]);
@@ -93,13 +92,9 @@ export function isConnectTimeoutError(error: unknown): boolean {
  */
 export function isPreExecutionConnectError(error: unknown): boolean {
 	const code = readErrorField(error, "code") ?? readErrorField(error, "errno");
-	if (code && PRE_EXECUTION_CONNECT_CODES.has(code)) {
-		return true;
-	}
-	const message = error instanceof Error ? error.message : String(error);
-	return /CONNECT_TIMEOUT|ECONNREFUSED|ETIMEDOUT|proxy request failed|cannot connect to the specified address|the database system is starting up/i.test(
-		message,
-	);
+	// A socket timeout or a proxy error may arrive after COMMIT. Only the driver
+	// or server can establish that no statement could have started.
+	return code !== null && PRE_EXECUTION_CONNECT_CODES.has(code);
 }
 
 export function isTransientPostgresConnectionError(error: unknown): boolean {

@@ -28,9 +28,9 @@ Powered by [<img src="./public/typesafe-logo.webp" alt="" width="16" height="16"
 
 <br>
 
-| `376,000+` | `1,880+` | `395,000+` | `Every 5 min` |
+| `376,000+` | `1,400+` | `395,000+` | `Every 5 min` |
 | :---: | :---: | :---: | :---: |
-| **Apple Doc Pages** | **WWDC Videos** | **Indexed Chunks** | **[Live Docs Radar](https://apple-rag.com/updates)** |
+| **Apple Doc Pages** | **WWDC Transcripts** | **Indexed Chunks** | **[Radar Batch Interval](https://apple-rag.com/updates)** |
 
 </div>
 
@@ -138,7 +138,7 @@ Agent task: "How do I bind NavigationStack path state on iOS 26/27?"
 ## Why Apple RAG
 
 - **Hybrid Retrieval + Decision Model Ranking** — Combines exact symbol/lexical matching with 2560-dim `pgvector` semantic recall, then ranks candidates with [<img src="./public/typesafe-logo.webp" alt="" width="15" height="15"> **Jev**](https://typesafe.ai/) against your query's API, platform, and OS version constraints. Requests from mainland China route automatically to Microsoft Decision 1.1 via ZenMux, with Qwen fallback if the primary ranker is unavailable.
-- **Apple Docs Pulse (Live Documentation Radar)** — A continuous 5-minute `ETag` collector monitors Apple framework roots and release notes, records structured diffs, deprecations, and beta changes, and publishes automated daily/weekly bilingual AI trend digests plus RSS/JSON feeds at [**apple-rag.com/updates**](https://apple-rag.com/updates).
+- **Apple Docs Pulse (Live Documentation Radar)** — Every five minutes, the collector checks a batch of framework pages and release notes using `ETag` headers. Explore diffs, deprecation notices, beta label changes, bilingual daily and weekly digests, and RSS and JSON feeds at [**apple-rag.com/updates**](https://apple-rag.com/updates).
 - **4-Stage Resilient `fetch`** — Resolves pages in order from the indexed corpus → fresh cache → official Apple DocC JSON → live extraction fallback, returning provenance metadata while keeping third-party pages strictly outside the Apple search index.
 - **Zero-Friction Compatibility & Isolated Credentials** — Supports modern stateless MCP `2026-07-28` alongside legacy `initialize` handshakes so Cursor, Claude Code, Codex, and VS Code connect out of the box. MCP tokens, authorized IPs, CLI device sessions, and automation keys are independently revocable while sharing one account quota.
 

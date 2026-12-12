@@ -45,6 +45,7 @@ export async function handleScheduled(env: Env): Promise<void> {
 				"DELETE FROM quota_reservations WHERE created_at<unixepoch()-86400",
 			).run();
 			await env.DB.prepare("DELETE FROM oauth_attempts WHERE expires_at<=unixepoch()").run();
+			await env.DB.prepare("DELETE FROM admin_sessions WHERE expires_at<=unixepoch()").run();
 			await env.DB.prepare("DELETE FROM web_sessions WHERE expires_at<=unixepoch()").run();
 			await env.DB.prepare(
 				`DELETE FROM usage_counters
@@ -150,7 +151,7 @@ async function processAppleContent(
 			const statsMessage =
 				`Collector Completed\n` +
 				`${durationSeconds}s | radar ${radarResult.claimed} (304:${radarResult.notModified}, upd:${radarResult.updated}, events:${radarResult.eventsRecorded}) | sweep ${result.claimed} (304:${result.notModified}, upd:${result.updated}, events:${result.eventsRecorded})\n` +
-				`Corpus: ${stats.docs_total} document URLs, ${stats.videos_total} video URLs\n` +
+				`Searchable: ${stats.indexed_docs} docs, ${stats.indexed_videos} videos (${stats.indexed_wwdc} WWDC)\n` +
 				`Readable pages: ${stats.readable_pages} | Indexed: ${stats.indexed_pages} | Chunks: ${stats.chunks_total}`;
 
 			logger.info(statsMessage);

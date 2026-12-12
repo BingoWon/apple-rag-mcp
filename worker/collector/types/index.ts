@@ -1,3 +1,5 @@
+import type { SubtitleProgress } from "../hls-subtitles";
+
 /**
  * Shared type definitions for the Apple RAG Collector
  *
@@ -19,6 +21,8 @@ interface DatabaseRecord {
 	readonly content: string;
 	readonly http_etag?: string | null;
 	readonly collect_count: number;
+	readonly check_failures: number;
+	readonly subtitle_progress?: SubtitleProgress | null;
 	readonly created_at: Date;
 	readonly updated_at: Date | null;
 }

@@ -1,153 +1,81 @@
-/**
- * Embedding Provider - DeepInfra API
- * Batched input requests against the standard embedding model with retry support.
- */
+import { DEEPINFRA_EMBEDDINGS_URL, embeddingUsage, normalizedVector } from "../services/embedding";
+import { DEEPINFRA_CONFIG, ModelRequestError, postModelJson } from "../services/model-request";
+import type { ModelUsageRecorder } from "../services/model-usage";
 
-import { embeddingUsage } from "../services/embedding.js";
-import type { ModelUsageRecorder } from "../services/model-usage.js";
-import { logger } from "./utils/logger.js";
+const BATCH_SIZE = 32;
+const BUDGET_MS = 120_000;
+const MAX_ATTEMPTS = 5;
 
-const DEEPINFRA_CONFIG = {
-	API_URL: "https://api.deepinfra.com/v1/openai/embeddings",
-	MODEL: "Qwen/Qwen3-Embedding-4B",
-	DIMENSION: 2560,
-	TIMEOUT_MS: 30_000,
-	BATCH_SIZE: 32,
-	GROUP_BUDGET_MS: 120_000,
-	MAX_ATTEMPTS: 5,
-	RETRY_BASE_DELAY_MS: 1_000,
-	RETRY_MAX_DELAY_MS: 30_000,
-} as const;
-
-class EmbeddingRequestError extends Error {
-	constructor(
-		message: string,
-		readonly retryable: boolean,
-		readonly retryAfterMs?: number,
-	) {
-		super(message);
-	}
+interface EmbeddingBatch {
+	data: { index: number; embedding: number[] }[];
+	usage?: { prompt_tokens?: number };
 }
 
-export class BatchEmbeddingProvider {
-	constructor(
-		private readonly apiKey: string,
-		private readonly recordUsage?: ModelUsageRecorder,
-	) {
-		if (!apiKey) throw new Error("DEEPINFRA_API_KEY is required");
-	}
-
-	async encodeBatch(texts: string[]): Promise<number[][]> {
-		if (!texts.length) return [];
-
-		const deadline = Date.now() + DEEPINFRA_CONFIG.GROUP_BUDGET_MS;
-		let lastError = new Error("Embedding retry budget exhausted");
-
-		for (let attempt = 1; attempt <= DEEPINFRA_CONFIG.MAX_ATTEMPTS; attempt++) {
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) break;
-			let inputTokens: number | undefined;
-			let delayMs: number;
-			try {
-				const res = await fetch(DEEPINFRA_CONFIG.API_URL, {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${this.apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({
-						model: DEEPINFRA_CONFIG.MODEL,
-						input: texts,
-						encoding_format: "float",
-					}),
-					signal: AbortSignal.timeout(Math.min(remaining, DEEPINFRA_CONFIG.TIMEOUT_MS)),
+async function encode(
+	texts: string[],
+	apiKey: string,
+	deadline: number,
+	record?: ModelUsageRecorder,
+) {
+	let failure = new Error("Embedding time budget exhausted");
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) break;
+		let inputTokens: number | undefined;
+		let delay: number;
+		try {
+			const result = await postModelJson<EmbeddingBatch>(
+				DEEPINFRA_EMBEDDINGS_URL,
+				apiKey,
+				{ model: DEEPINFRA_CONFIG.EMBEDDING_MODEL, input: texts, encoding_format: "float" },
+				AbortSignal.timeout(Math.min(30_000, remaining)),
+			);
+			inputTokens = result?.usage?.prompt_tokens;
+			if (!Array.isArray(result?.data) || result.data.length !== texts.length)
+				throw Error("Invalid embedding count");
+			return result.data
+				.sort((a, b) => a.index - b.index)
+				.map((item, i) => {
+					if (item.index !== i) throw Error("Invalid embedding index");
+					return normalizedVector(item.embedding);
 				});
-
-				if (!res.ok) {
-					throw new EmbeddingRequestError(
-						`API error ${res.status}: ${await res.text().catch(() => "")}`,
-						res.status === 429 || res.status >= 500,
-						parseRetryAfter(res.headers.get("retry-after")),
-					);
-				}
-
-				const json = (await res.json()) as {
-					data: Array<{ embedding: number[]; index: number }>;
-					usage?: { prompt_tokens?: number };
-				};
-				inputTokens = json?.usage?.prompt_tokens;
-
-				if (json.data?.length !== texts.length) {
-					throw new Error(
-						`Invalid response: expected ${texts.length} embeddings, got ${json.data?.length || 0}`,
-					);
-				}
-
-				const ordered = [...json.data].sort((a, b) => a.index - b.index);
-				if (
-					ordered.some(
-						(item, index) =>
-							item.index !== index || item.embedding.length !== DEEPINFRA_CONFIG.DIMENSION,
-					)
-				) {
-					throw new Error("Invalid embedding indices or dimensions");
-				}
-
-				return ordered.map((item) => this.l2Normalize(item.embedding));
-			} catch (e) {
-				lastError = e instanceof Error ? e : new Error(String(e));
-				if (
-					attempt === DEEPINFRA_CONFIG.MAX_ATTEMPTS ||
-					(e instanceof EmbeddingRequestError && !e.retryable)
-				) {
-					break;
-				}
-
-				const retryAfterMs = e instanceof EmbeddingRequestError ? e.retryAfterMs : undefined;
-				delayMs =
-					retryAfterMs ??
-					Math.min(
-						DEEPINFRA_CONFIG.RETRY_MAX_DELAY_MS,
-						DEEPINFRA_CONFIG.RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
-					);
-			} finally {
-				this.recordUsage?.(embeddingUsage(inputTokens));
-			}
-			if (delayMs >= deadline - Date.now()) break;
-			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		} catch (error) {
+			const modelError = error instanceof ModelRequestError ? error : null;
+			failure = Error(
+				modelError?.status
+					? `HTTP ${modelError.status}`
+					: (modelError?.message ?? "Embedding request failed"),
+			);
+			if (modelError?.retryable === false || attempt + 1 >= MAX_ATTEMPTS) break;
+			delay =
+				modelError?.retryAt && Number.isFinite(modelError.retryAt)
+					? Math.max(0, modelError.retryAt - Date.now())
+					: 1000 * 2 ** attempt;
+		} finally {
+			record?.(embeddingUsage(inputTokens));
 		}
-
-		logger.warn(`Embedding failed (batch ${texts.length}): ${lastError.message}`);
-		throw lastError;
+		if (delay >= deadline - Date.now()) break;
+		await new Promise((resolve) => setTimeout(resolve, delay));
 	}
-
-	private l2Normalize(vector: number[]): number[] {
-		const norm = Math.sqrt(vector.reduce((sum, val) => sum + val * val, 0));
-		return norm === 0 ? vector : vector.map((val) => val / norm);
-	}
+	throw failure;
 }
 
-function parseRetryAfter(value: string | null): number | undefined {
-	if (!value) return undefined;
-	const seconds = Number(value);
-	if (Number.isFinite(seconds)) return seconds >= 0 ? seconds * 1_000 : undefined;
-	const date = Date.parse(value);
-	return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
-}
-
+// Keep the completed prefix on partial failure. The collector commits only whole
+// documents, including unchanged pages that do not need an embedding at all.
 export async function createEmbeddings(
 	texts: string[],
 	apiKey: string,
-	recordUsage?: ModelUsageRecorder,
-): Promise<number[][]> {
-	if (!texts.length) return [];
-
-	const provider = new BatchEmbeddingProvider(apiKey, recordUsage);
-	const embeddings: number[][] = [];
-	for (let start = 0; start < texts.length; start += DEEPINFRA_CONFIG.BATCH_SIZE) {
-		embeddings.push(
-			...(await provider.encodeBatch(texts.slice(start, start + DEEPINFRA_CONFIG.BATCH_SIZE))),
-		);
+	record?: ModelUsageRecorder,
+) {
+	const vectors: number[][] = [];
+	const deadline = Date.now() + BUDGET_MS;
+	try {
+		if (texts.length && !apiKey) throw Error("Missing embedding credential");
+		for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+			vectors.push(...(await encode(texts.slice(i, i + BATCH_SIZE), apiKey, deadline, record)));
+		}
+		return { vectors, error: null };
+	} catch (error) {
+		return { vectors, error: error instanceof Error ? error : Error("Embedding failed") };
 	}
-	return embeddings;
 }

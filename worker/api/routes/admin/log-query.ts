@@ -45,7 +45,10 @@ export function logConditions(
 	};
 	equal("channel", query.channel);
 	equal("outcome", query.outcome);
-	equal("error_code", query.reason);
+	if (query.reason?.trim()) {
+		clauses.push("instr(','||upper(coalesce(error_code,''))||',', ','||upper(?)||',')>0");
+		values.push(query.reason.trim());
+	}
 	if (query.from) {
 		clauses.push("julianday(created_at) >= julianday(?)");
 		values.push(query.from);
@@ -74,6 +77,7 @@ export function logConditions(
 							"actual_query",
 							"(SELECT name FROM users WHERE users.id = search_logs.user_id)",
 						];
+		fields.push("request_id");
 		// INSTR supports long URLs and treats %, _ and quotes literally (D1 LIKE is limited to 50 bytes).
 		clauses.push(
 			`(${fields.map((f) => `instr(lower(coalesce(${f},'')),lower(?)) > 0`).join(" OR ")})`,

@@ -22,7 +22,7 @@ async function sampleWorkerColo(): Promise<string> {
 }
 
 const COOLDOWN_MS = 5 * 60 * 1000;
-// ponytail: best-effort per-isolate dedup; shared coordination only if duplicate alerts become a problem.
+// Deduplication is local to the current Worker isolate.
 const sentAlerts = new Map<string, number>();
 
 export function createModelAlertReporter(

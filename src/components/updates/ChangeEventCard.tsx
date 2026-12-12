@@ -6,6 +6,7 @@ import {
 } from "@tabler/icons-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { changeNote } from "../../../shared/change-note";
 import { parseUTCDate } from "../../../shared/datetime";
 import type { DocChangeEventItem, DocChangeKind } from "../../../shared/doc-updates";
 
@@ -115,15 +116,17 @@ export function ChangeEventCard({ event, onFilterFramework }: ChangeEventCardPro
 						href={event.url}
 						target="_blank"
 						rel="noopener noreferrer"
-						className="group inline-flex items-center gap-1 text-[15px] font-medium leading-snug text-foreground transition-colors hover:text-brand-strong dark:hover:text-brand"
+						className="group inline-flex max-w-full items-center gap-1 text-[15px] font-medium leading-snug text-foreground transition-colors hover:text-brand-strong dark:hover:text-brand"
 					>
-						<span className="break-words">{event.title}</span>
+						<span className="[overflow-wrap:anywhere]">{event.title}</span>
 						<IconArrowUpRight
 							className="h-3.5 w-3.5 shrink-0 text-subtle transition-colors group-hover:text-brand-strong dark:group-hover:text-brand"
 							aria-hidden="true"
 						/>
 					</a>
-					<p className="mt-1 text-xs leading-relaxed text-muted sm:text-[13px]">{event.summary}</p>
+					<p className="mt-1 text-xs leading-relaxed text-muted sm:text-[13px]">
+						{i18n.resolvedLanguage?.startsWith("zh") ? changeNote(event).zh : event.summary}
+					</p>
 				</div>
 
 				{event.diff_snippet && (

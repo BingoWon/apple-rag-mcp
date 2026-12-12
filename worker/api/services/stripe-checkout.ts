@@ -30,55 +30,7 @@ export async function reconcileCheckouts(
 	const failures: unknown[] = [];
 	for (const attempt of results) {
 		try {
-			const session = attempt.session_id
-				? await client.checkout.sessions.retrieve(attempt.session_id, {
-						expand: ["payment_intent"],
-					})
-				: await findUnacknowledgedSession(client, attempt);
-			if (!session) {
-				await env.DB.prepare(
-					"DELETE FROM checkout_attempts WHERE attempt_id=? AND session_id IS NULL",
-				)
-					.bind(attempt.attempt_id)
-					.run();
-				continue;
-			}
-			if (
-				!session.livemode ||
-				session.metadata?.attempt !== attempt.attempt_id ||
-				session.client_reference_id !== attempt.user_id ||
-				session.metadata.userId !== attempt.user_id
-			)
-				throw Error("Checkout ownership could not be verified");
-			if (!attempt.session_id)
-				await env.DB.prepare(
-					"UPDATE checkout_attempts SET session_id=? WHERE attempt_id=? AND session_id IS NULL",
-				)
-					.bind(session.id, attempt.attempt_id)
-					.run();
-			if (session.status === "open") continue;
-			const intent = typeof session.payment_intent === "object" ? session.payment_intent : null;
-			if (
-				session.status === "expired" ||
-				(session.status === "complete" &&
-					session.payment_status === "unpaid" &&
-					(intent?.status === "canceled" ||
-						(intent?.status === "requires_payment_method" && intent.last_payment_error)))
-			) {
-				await env.DB.prepare("DELETE FROM checkout_attempts WHERE attempt_id=?")
-					.bind(attempt.attempt_id)
-					.run();
-			} else if (session.status === "complete") {
-				if (session.mode === "payment") await fulfillPass(env.DB, session);
-				if (session.mode === "subscription") {
-					const id =
-						typeof session.subscription === "string"
-							? session.subscription
-							: session.subscription?.id;
-					if (!id) throw Error("Completed checkout is missing its subscription");
-					await reconcileSubscription(env.DB, client, attempt.user_id, id, now);
-				}
-			}
+			await resolveCheckout(env.DB, client, attempt, now, false);
 		} catch (error) {
 			console.error(
 				"Checkout recovery failed",
@@ -90,6 +42,88 @@ export async function reconcileCheckouts(
 	}
 	if (failures.length)
 		throw new AggregateError(failures, "Unresolved checkout attempts will be retried");
+}
+
+// Only a verified terminal, unpaid session is safe to discard. A paid session is
+// reconciled first and the user must see the changed entitlement before deleting.
+async function resolveCheckout(
+	db: D1Database,
+	client: Stripe,
+	attempt: PendingCheckout,
+	now: number,
+	closeOpen: boolean,
+): Promise<boolean> {
+	const session = attempt.session_id
+		? await client.checkout.sessions.retrieve(attempt.session_id, { expand: ["payment_intent"] })
+		: await findUnacknowledgedSession(client, attempt);
+	if (!session) {
+		if (attempt.expires_at > now) return false;
+		await db
+			.prepare("DELETE FROM checkout_attempts WHERE attempt_id=? AND session_id IS NULL")
+			.bind(attempt.attempt_id)
+			.run();
+		return true;
+	}
+	if (
+		!session.livemode ||
+		session.metadata?.attempt !== attempt.attempt_id ||
+		session.client_reference_id !== attempt.user_id ||
+		session.metadata.userId !== attempt.user_id
+	)
+		throw Error("Checkout ownership could not be verified");
+	if (!attempt.session_id)
+		await db
+			.prepare(
+				"UPDATE checkout_attempts SET session_id=? WHERE attempt_id=? AND session_id IS NULL",
+			)
+			.bind(session.id, attempt.attempt_id)
+			.run();
+
+	const intent = typeof session.payment_intent === "object" ? session.payment_intent : null;
+	const failed =
+		session.status === "complete" &&
+		session.payment_status === "unpaid" &&
+		(intent?.status === "canceled" ||
+			(intent?.status === "requires_payment_method" && intent.last_payment_error));
+	if (session.status === "open") {
+		if (!closeOpen) return false;
+		const expired = await client.checkout.sessions.expire(session.id);
+		if (expired.id !== session.id || expired.status !== "expired") return false;
+	} else if (session.status !== "expired" && !failed) {
+		if (session.status !== "complete") return false;
+		if (session.mode === "payment") await fulfillPass(db, session);
+		if (session.mode === "subscription") {
+			const id =
+				typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+			if (!id) throw Error("Completed checkout is missing its subscription");
+			await reconcileSubscription(db, client, attempt.user_id, id, now);
+		}
+		return false;
+	}
+	await db
+		.prepare("DELETE FROM checkout_attempts WHERE attempt_id=? AND session_id=?")
+		.bind(attempt.attempt_id, session.id)
+		.run();
+	return true;
+}
+
+export async function closePendingCheckout(
+	env: Pick<Env, "DB" | "STRIPE_SECRET_KEY">,
+	userId: string,
+) {
+	const pending = await env.DB.prepare(
+		"SELECT attempt_id,user_id,session_id,expires_at FROM checkout_attempts WHERE user_id=?",
+	)
+		.bind(userId)
+		.first<PendingCheckout>();
+	if (!pending) return true;
+	return resolveCheckout(
+		env.DB,
+		createStripeClient(env.STRIPE_SECRET_KEY),
+		pending,
+		Math.floor(Date.now() / 1000),
+		true,
+	);
 }
 
 const MAX_UNACKNOWLEDGED_SESSION_SCAN = 500;
@@ -105,7 +139,7 @@ async function findUnacknowledgedSession(
 		limit: 100,
 	})) {
 		if (session.metadata?.attempt === attempt.attempt_id) return session;
-		if (++scanned >= MAX_UNACKNOWLEDGED_SESSION_SCAN) break;
+		if (++scanned >= MAX_UNACKNOWLEDGED_SESSION_SCAN) throw Error("Checkout lookup incomplete");
 	}
 }
 
@@ -129,9 +163,9 @@ export async function checkoutSession(
 			expires = Math.floor(Date.now() / 1000) + 3600;
 		await db
 			.prepare(
-				"INSERT INTO checkout_attempts(user_id,attempt_id,price_id,expires_at,parameters) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM user_subscriptions WHERE user_id=? AND ((stripe_subscription_id IS NOT NULL) OR (?='subscription' AND payment_type='one_time' AND julianday(current_period_end)>julianday('now')))) ON CONFLICT(user_id) DO NOTHING",
+				"INSERT INTO checkout_attempts(user_id,attempt_id,price_id,expires_at,parameters) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE id=?) AND NOT EXISTS(SELECT 1 FROM user_subscriptions WHERE user_id=? AND ((stripe_subscription_id IS NOT NULL) OR (?='subscription' AND payment_type='one_time' AND julianday(current_period_end)>julianday('now')))) ON CONFLICT(user_id) DO NOTHING",
 			)
-			.bind(userId, id, priceId, expires, JSON.stringify(params), userId, params.mode)
+			.bind(userId, id, priceId, expires, JSON.stringify(params), userId, userId, params.mode)
 			.run();
 		const attempt = await db
 			.prepare("SELECT * FROM checkout_attempts WHERE user_id=?")

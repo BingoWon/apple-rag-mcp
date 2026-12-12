@@ -15,7 +15,6 @@ import type {
 } from "../../shared/doc-updates";
 import type { ToolActivity, UsagePeriod } from "../../shared/tool-activity";
 import { getSignupSource } from "./attribution";
-import { ADMIN_PASSWORD_HEADER, ADMIN_SESSION_KEY } from "./constants";
 import { importWithRecovery, observeServerVersion } from "./deployment-recovery";
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -64,150 +63,91 @@ function buildUrl(baseURL: string, path: string, params?: QueryParams): string {
 	return `${base}${base.includes("?") ? "&" : "?"}${qs}`;
 }
 
-function createTimedSignal(signal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
-	const controller = new AbortController();
-	const timer = setTimeout(() => {
-		controller.abort(new DOMException("Request timed out", "TimeoutError"));
-	}, REQUEST_TIMEOUT_MS);
-
-	const onAbort = () => controller.abort(signal?.reason);
-	if (signal) {
-		if (signal.aborted) {
-			controller.abort(signal.reason);
-		} else {
-			signal.addEventListener("abort", onAbort, { once: true });
-		}
-	}
-
-	return {
-		signal: controller.signal,
-		cleanup: () => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
-		},
-	};
-}
-
 class ApiClient {
-	private baseURL: string;
-
-	constructor(baseURL = "/api") {
-		this.baseURL = baseURL;
-	}
-
 	private async request<T>(
 		method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH",
 		path: string,
 		data?: unknown,
 		config?: RequestConfig,
-	): Promise<{ ok: boolean; status: number; body: unknown; data: ApiResponse<T> | null }> {
-		const headers = new Headers({ "Content-Type": "application/json" });
-		if (config?.headers) {
-			for (const [key, value] of Object.entries(config.headers)) {
-				headers.set(key, value);
-			}
+	): Promise<ApiResponse<T>> {
+		const admin = path.startsWith("/admin/");
+		const headers = new Headers(config?.headers);
+		if (data !== undefined) headers.set("Content-Type", "application/json");
+		if (!admin && !path.startsWith("/oauth/") && !headers.has("Authorization")) {
+			try {
+				const raw = localStorage.getItem("auth-storage");
+				const token = raw && JSON.parse(raw).state?.token;
+				if (token) headers.set("Authorization", `Bearer ${token}`);
+			} catch {}
 		}
 
-		try {
-			const raw = localStorage.getItem("auth-storage");
-			if (raw) {
-				const token = JSON.parse(raw).state?.token;
-				if (token && !headers.has("Authorization") && !path.startsWith("/oauth/")) {
-					headers.set("Authorization", `Bearer ${token}`);
-				}
-			}
-		} catch {}
-
-		if (path.includes("/admin")) {
-			const pw = localStorage.getItem(ADMIN_SESSION_KEY);
-			if (pw) headers.set(ADMIN_PASSWORD_HEADER, pw);
-		}
-
-		const { signal, cleanup } = createTimedSignal(config?.signal);
-		let response: Response;
-		try {
-			response = await fetch(buildUrl(this.baseURL, path, config?.params), {
-				method,
-				headers,
-				body: data !== undefined ? JSON.stringify(data) : undefined,
-				signal,
-			});
-		} finally {
-			cleanup();
-		}
-
+		const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+		const signal = config?.signal ? AbortSignal.any([config.signal, deadline]) : deadline;
+		const response = await fetch(buildUrl("/api", path, config?.params), {
+			method,
+			headers,
+			signal,
+			body: data === undefined ? undefined : JSON.stringify(data),
+		});
 		observeServerVersion(response.headers.get("x-app-version"));
-		const body = await response.json().catch(() => null);
+		const body: unknown = await response.json().catch((error: unknown) => {
+			signal.throwIfAborted();
+			if (error instanceof SyntaxError) return null;
+			throw error;
+		});
+		signal.throwIfAborted();
 		const parsed =
-			body && typeof body === "object" && !Array.isArray(body) ? (body as ApiResponse<T>) : null;
-
-		if (!response.ok) {
-			const isAuthEndpoint = path.includes("/auth/login") || path.includes("/auth/register");
-			if ((response.status === 401 || response.status === 403) && !isAuthEndpoint) {
-				if (path.includes("/admin")) {
-					localStorage.removeItem(ADMIN_SESSION_KEY);
-					if (typeof window !== "undefined") {
-						window.dispatchEvent(new CustomEvent("admin-auth-expired"));
-					}
-				} else if (response.status === 401 && headers.has("Authorization")) {
-					const rejected = headers.get("Authorization");
-					void importWithRecovery(() => import("@/stores/auth")).then(({ useAuthStore }) => {
-						const state = useAuthStore.getState();
-						if (rejected === `Bearer ${state.token}`) state.clearSession();
-					});
-				}
+			body && typeof body === "object" && "success" in body && typeof body.success === "boolean"
+				? (body as ApiResponse<T>)
+				: null;
+		if (response.ok) {
+			if (!parsed) throw new ApiError("Invalid JSON API response", response.status);
+			return parsed;
+		}
+		if (response.status === 401) {
+			if (admin && path !== "/admin/session") {
+				window.dispatchEvent(new CustomEvent("admin-auth-expired"));
+			} else if (
+				!admin &&
+				!path.startsWith("/auth/login") &&
+				!path.startsWith("/auth/register") &&
+				headers.has("Authorization")
+			) {
+				const rejected = headers.get("Authorization");
+				void importWithRecovery(() => import("@/stores/auth")).then(({ useAuthStore }) => {
+					const state = useAuthStore.getState();
+					if (rejected === `Bearer ${state.token}`) state.clearSession();
+				});
 			}
 		}
 
-		return { ok: response.ok, status: response.status, body, data: parsed };
-	}
-
-	private toError(status: number, body: unknown, parsed: ApiResponse<unknown> | null): ApiError {
-		const message =
-			parsed?.error?.message || extractErrorMessage(body) || `Request failed with status ${status}`;
-		return new ApiError(message, status, body);
-	}
-
-	async get<T>(url: string, config?: RequestConfig): Promise<ApiResponse<T>> {
-		const res = await this.request<T>("GET", url, undefined, config);
-		if (!res.ok) throw this.toError(res.status, res.body, res.data);
-		return res.data as ApiResponse<T>;
-	}
-
-	async post<T>(url: string, data?: unknown, config?: RequestConfig): Promise<ApiResponse<T>> {
-		const res = await this.request<T>("POST", url, data, config);
-		if (res.ok) return res.data as ApiResponse<T>;
-		if (res.data?.success === false && res.data.error) {
-			return res.data;
+		const message = extractErrorMessage(body);
+		if (method !== "GET" && method !== "PATCH" && path !== "/admin/session") {
+			if (parsed?.success === false) return parsed;
+			if (method === "POST" && message)
+				return { success: false, error: { code: "VALIDATION_ERROR", message } };
 		}
-		const message = extractErrorMessage(res.body);
-		if (message) {
-			return {
-				success: false,
-				error: { code: "VALIDATION_ERROR", message },
-			} as ApiResponse<T>;
-		}
-		throw this.toError(res.status, res.body, res.data);
+		throw new ApiError(
+			parsed?.error?.message || message || `Request failed with status ${response.status}`,
+			response.status,
+			body,
+		);
 	}
 
-	async put<T>(url: string, data?: unknown, config?: RequestConfig): Promise<ApiResponse<T>> {
-		const res = await this.request<T>("PUT", url, data, config);
-		if (res.ok) return res.data as ApiResponse<T>;
-		if (res.data?.success === false) return res.data;
-		throw this.toError(res.status, res.body, res.data);
+	get<T>(url: string, config?: RequestConfig) {
+		return this.request<T>("GET", url, undefined, config);
 	}
-
-	async delete<T>(url: string, config?: RequestConfig): Promise<ApiResponse<T>> {
-		const res = await this.request<T>("DELETE", url, undefined, config);
-		if (res.ok) return res.data as ApiResponse<T>;
-		if (res.data?.success === false) return res.data;
-		throw this.toError(res.status, res.body, res.data);
+	post<T>(url: string, data?: unknown, config?: RequestConfig) {
+		return this.request<T>("POST", url, data, config);
 	}
-
-	async patch<T>(url: string, data?: unknown, config?: RequestConfig): Promise<ApiResponse<T>> {
-		const res = await this.request<T>("PATCH", url, data, config);
-		if (!res.ok) throw this.toError(res.status, res.body, res.data);
-		return res.data as ApiResponse<T>;
+	put<T>(url: string, data?: unknown, config?: RequestConfig) {
+		return this.request<T>("PUT", url, data, config);
+	}
+	delete<T>(url: string, config?: RequestConfig) {
+		return this.request<T>("DELETE", url, undefined, config);
+	}
+	patch<T>(url: string, data?: unknown, config?: RequestConfig) {
+		return this.request<T>("PATCH", url, data, config);
 	}
 
 	// Auth endpoints
@@ -301,7 +241,7 @@ class ApiClient {
 			days?: number;
 			q?: string;
 			limit?: number;
-			offset?: number;
+			cursor?: string;
 		},
 		signal?: AbortSignal,
 	) {
@@ -338,8 +278,14 @@ class ApiClient {
 	}
 
 	// Admin endpoints
-	async verifyAdminSession() {
-		return this.get("/admin");
+	async adminSession(signal: AbortSignal) {
+		return this.get<{ expires_at: number }>("/admin/session", { signal });
+	}
+	async loginAdmin(password: string) {
+		return this.post<{ expires_at: number }>("/admin/session", { password });
+	}
+	async logoutAdmin() {
+		return this.delete("/admin/session");
 	}
 
 	async getAdminStats(query: AdminStatsQuery, signal?: AbortSignal) {

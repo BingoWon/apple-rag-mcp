@@ -51,6 +51,27 @@ export function LogDetails({
 				["admin.col_status", log.status_code],
 				["admin.col_reason", log.reason],
 				[
+					"admin.embedding_attempts",
+					log.embedding_attempts?.length ? (
+						<ol key="attempts" className="space-y-2 tabular-nums">
+							{log.embedding_attempts.map((a) => (
+								<li key={a.attempt} className="flex flex-wrap items-baseline gap-x-2">
+									<span>
+										#{a.attempt} {a.provider}
+									</span>
+									<span className={a.outcome === "success" ? "text-success" : "text-destructive"}>
+										{a.http_status ? `HTTP ${a.http_status}` : t(`admin.attempt_${a.outcome}`)}
+									</span>
+									<span className="text-xs text-subtle">
+										{t("admin.elapsed_budget", { elapsed: a.elapsed_ms, budget: a.timeout_ms })}
+									</span>
+								</li>
+							))}
+						</ol>
+					) : undefined,
+				],
+
+				[
 					"admin.col_source",
 					kind === "fetch"
 						? log.content_source

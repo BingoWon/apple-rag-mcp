@@ -1,3 +1,4 @@
+export const DIFF_PREVIEW_LIMIT = 3000;
 export const DOC_CHANGE_KINDS = [
 	"added",
 	"deprecated",
@@ -116,7 +117,7 @@ export interface UpdatesSummaryResponse {
 export interface UpdatesFeedResponse {
 	events: DocChangeEventItem[];
 	total: number;
-	has_more: boolean;
+	next_cursor: string | null;
 }
 
 export interface UpdatesDigestsResponse {
@@ -209,8 +210,13 @@ export function isReleaseNotesUrl(url: string): boolean {
 }
 
 export function extractFrameworkFromUrl(url: string, moduleHint?: string | null): string {
-	if (url.startsWith("https://developer.apple.com/videos/play/")) {
-		return "WWDC Videos";
+	const video = /^https:\/\/developer\.apple\.com\/videos\/play\/([^/]+)\//i.exec(url);
+	if (video) {
+		const series = video[1]!.toLowerCase();
+		if (/^wwdc\d{4}$/.test(series)) return "WWDC Videos";
+		if (series === "meet-with-apple") return "Meet with Apple";
+		if (series === "tech-talks") return "Tech Talks";
+		return "Apple Developer Videos";
 	}
 	const trimmedHint = moduleHint?.trim();
 	if (trimmedHint && trimmedHint.length <= 64) {

@@ -1,19 +1,4 @@
-/**
- * Hybrid Search Engine for Apple Developer Documentation
- *
- * Advanced implementation combining Semantic Search for RAG with precise
- * Keyword Search and Hybrid Search, optimized for developer documentation retrieval.
- *
- * Pipeline: Query → [Vector (4N) + Technical Term (4N)] → Merge → Title Merge → AI Rerank → Results
- *
- * Features:
- * - 4N+4N hybrid candidate strategy
- * - Semantic vector search with pgvector HNSW
- * - Technical term search with PostgreSQL 'simple' configuration
- * - Title-based content merging
- * - AI reranking with Qwen3-Reranker-8B
- */
-
+/** Hybrid retrieval. Keep semantic candidates first and rank one document per URL. */
 import type {
 	AdditionalUrl,
 	EmbeddingService,
@@ -24,35 +9,8 @@ import { logger } from "../shared/logger.js";
 import type { DatabaseService } from "./database.js";
 import type { RerankerService } from "./reranker.js";
 
-export interface ParsedChunk {
-	content: string;
-	title: string | null;
-}
-
-export interface ProcessedResult {
-	id: string;
-	url: string;
-	title: string | null;
-	content: string;
-	contentLength: number;
-	chunk_index: number;
-	total_chunks: number;
-	mergedChunkIndices?: number[];
-}
-
-export interface RankedSearchResult {
-	id: string;
-	url: string;
-	title: string | null;
-	content: string;
-	chunk_index: number;
-	total_chunks: number;
-	mergedChunkIndices?: number[];
-	original_index: number;
-}
-
 export interface SearchEngineResult {
-	results: RankedSearchResult[];
+	results: SearchResult[];
 	additionalUrls: AdditionalUrl[];
 	degradations: string[];
 }
@@ -70,22 +28,6 @@ export class SearchEngine {
 	async search(query: string, options: SearchOptions = {}): Promise<SearchEngineResult> {
 		const { resultCount = 4, signal } = options;
 		signal?.throwIfAborted();
-		return this.hybridSearchWithReranker(query, resultCount, signal);
-	}
-
-	/**
-	 * Hybrid search with 4N+4N candidate strategy
-	 *
-	 * 1. Parallel: Vector search (4N) + Technical term search (4N)
-	 * 2. Merge and deduplicate by ID
-	 * 3. Title-based content merging
-	 * 4. AI reranking for optimal results
-	 */
-	private async hybridSearchWithReranker(
-		query: string,
-		resultCount: number,
-		signal?: AbortSignal,
-	): Promise<SearchEngineResult> {
 		const candidateCount = resultCount * 4;
 		const degradations: string[] = [];
 		const onFallback = (reason: string) => {
@@ -117,14 +59,13 @@ export class SearchEngine {
 			logger.warn(`Keyword retrieval unavailable: ${String(keywordOutcome.reason)}`);
 		}
 
-		const mergedCandidates = this.mergeCandidates(semanticResults, keywordResults);
-		const processedResults = this.processResults(mergedCandidates);
+		const processedResults = this.mergeByUrl([...semanticResults, ...keywordResults]);
 
 		if (processedResults.length === 0) {
 			return { results: [], additionalUrls: [], degradations };
 		}
 
-		let finalResults: RankedSearchResult[];
+		let order: number[];
 
 		try {
 			const rankedDocuments = await this.reranker.rerank(
@@ -136,20 +77,7 @@ export class SearchEngine {
 			);
 			signal?.throwIfAborted();
 
-			// Step 5: Map back to final results
-			finalResults = rankedDocuments.map((doc) => {
-				const processed = processedResults[doc.originalIndex];
-				return {
-					id: processed.id,
-					url: processed.url,
-					title: processed.title,
-					content: processed.content,
-					chunk_index: processed.chunk_index,
-					total_chunks: processed.total_chunks,
-					mergedChunkIndices: processed.mergedChunkIndices,
-					original_index: doc.originalIndex,
-				};
-			});
+			order = rankedDocuments.map((doc) => doc.originalIndex);
 		} catch (error) {
 			signal?.throwIfAborted();
 			degradations.push("RERANKING_UNAVAILABLE");
@@ -157,23 +85,14 @@ export class SearchEngine {
 				`Reranking failed, falling back to original order (query_length: ${query.length}, candidates: ${processedResults.length}): ${error instanceof Error ? error.message : String(error)}`,
 			);
 
-			// Fallback: use original order, truncate to requested count
-			finalResults = processedResults.slice(0, resultCount).map((processed, index) => ({
-				id: processed.id,
-				url: processed.url,
-				title: processed.title,
-				content: processed.content,
-				chunk_index: processed.chunk_index,
-				total_chunks: processed.total_chunks,
-				mergedChunkIndices: processed.mergedChunkIndices,
-				original_index: index,
-			}));
-
-			logger.warn(`Reranking failed, using original order with ${finalResults.length} results`);
+			order = processedResults.slice(0, resultCount).map((_, i) => i);
 		}
-
-		// Collect additional URLs
-		const additionalUrls = this.collectAdditionalUrls(processedResults, finalResults);
+		const finalResults = order.map((index) => processedResults[index]);
+		const selected = new Set(order);
+		const additionalUrls = processedResults
+			.filter((_, i) => !selected.has(i))
+			.slice(0, 10)
+			.map(({ url, title, contentLength }) => ({ url, title, characterCount: contentLength }));
 
 		return { results: finalResults, additionalUrls, degradations: [...new Set(degradations)] };
 	}
@@ -215,74 +134,13 @@ export class SearchEngine {
 		return results;
 	}
 
-	/**
-	 * Merge and deduplicate candidates from semantic and keyword search
-	 */
-	private mergeCandidates(
-		semanticResults: SearchResult[],
-		keywordResults: SearchResult[],
-	): SearchResult[] {
+	private mergeByUrl(results: SearchResult[]): SearchResult[] {
+		const urlGroups = new Map<string, SearchResult[]>();
 		const seen = new Set<string>();
 
-		// Prioritize semantic results, then add unique keyword results
-		return [
-			...semanticResults.filter((result) => {
-				if (seen.has(result.id)) return false;
-				seen.add(result.id);
-				return true;
-			}),
-			...keywordResults.filter((result) => {
-				if (seen.has(result.id)) return false;
-				seen.add(result.id);
-				return true;
-			}),
-		];
-	}
-
-	/**
-	 * Collect additional URLs from processed results
-	 */
-	private collectAdditionalUrls(
-		processedResults: ProcessedResult[],
-		finalResults: RankedSearchResult[],
-	): AdditionalUrl[] {
-		const finalUrls = new Set(finalResults.map((r) => r.url));
-
-		return processedResults
-			.filter((r) => !finalUrls.has(r.url))
-			.reduce((urls, r) => {
-				if (!urls.some((u) => u.url === r.url)) {
-					urls.push({
-						url: r.url,
-						title: r.title,
-						characterCount: r.contentLength,
-					});
-				}
-				return urls;
-			}, [] as AdditionalUrl[])
-			.slice(0, 10);
-	}
-
-	/**
-	 * Process RAG candidates by document URL
-	 */
-	private processResults(candidates: SearchResult[]): ProcessedResult[] {
-		return this.mergeByUrl(candidates);
-	}
-
-	private parseChunk(content: string, title: string | null): ParsedChunk {
-		// Since data migration is complete, content is now plain text
-		// and title comes from the dedicated title field
-		return {
-			title: title || "",
-			content: content,
-		};
-	}
-
-	private mergeByUrl(results: SearchResult[]): ProcessedResult[] {
-		const urlGroups = new Map<string, SearchResult[]>();
-
 		for (const result of results) {
+			if (seen.has(result.id)) continue;
+			seen.add(result.id);
 			if (!urlGroups.has(result.url)) {
 				urlGroups.set(result.url, []);
 			}
@@ -291,14 +149,12 @@ export class SearchEngine {
 
 		return Array.from(urlGroups.values()).map((group) => {
 			const primary = group[0];
-			const { title } = this.parseChunk(primary.content, primary.title);
+			const title = primary.title || "";
 
 			// Sort and merge chunks by original index to maintain proper content order
-			const chunkIndices = group.map((r) => r.chunk_index).sort((a, b) => a - b);
-			const mergedContent = group
-				.sort((a, b) => a.chunk_index - b.chunk_index)
-				.map((r) => this.parseChunk(r.content, r.title).content)
-				.join("\n\n---\n\n");
+			group.sort((a, b) => a.chunk_index - b.chunk_index);
+			const chunkIndices = group.map((r) => r.chunk_index);
+			const mergedContent = group.map((r) => r.content).join("\n\n---\n\n");
 
 			// Keep the real total_chunks so downstream completeness checks match mergedChunkIndices.
 			const chunk_index = chunkIndices[0];

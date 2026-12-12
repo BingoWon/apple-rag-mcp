@@ -1,13 +1,12 @@
-import postgres from "postgres";
-import {
-	DOC_CHANGE_KINDS,
-	type DocChangeDigest,
-	type DocChangeEventItem,
-	type DocChangeKind,
-	type UpdatesSummaryResponse,
+import { DIFF_PREVIEW_LIMIT } from "../../../shared/doc-updates";
+import type {
+	DocChangeDigest,
+	DocChangeEventItem,
+	UpdatesSummaryResponse,
 } from "../../../shared/doc-updates.js";
 import { SITE_ORIGIN } from "../../../shared/site.js";
-import type { Env } from "../../shared/types.js";
+import { feedQuery, InvalidFeedCursor, loadUpdateFeed } from "../../services/update-feed";
+import { openReportDatabase } from "../../shared/postgres-client";
 import { ApiErrorCode } from "../constants/error-codes";
 import { createOpenAPIApp } from "../utils/openapi";
 
@@ -16,28 +15,6 @@ const app = createOpenAPIApp();
 const SUMMARY_TTL = 300;
 const FEED_TTL = 180;
 const SYNDICATION_TTL = 600;
-const VALID_KINDS = new Set<string>(DOC_CHANGE_KINDS);
-
-function createPgClient(env: Env) {
-	return postgres({
-		host: env.RAG_DB_HOST,
-		port: Number.parseInt(env.RAG_DB_PORT || "5432", 10),
-		database: env.RAG_DB_DATABASE,
-		username: env.RAG_DB_USER,
-		password: env.RAG_DB_PASSWORD || "",
-		ssl: env.RAG_DB_SSLMODE !== "disable",
-		max: 1,
-		idle_timeout: 10,
-		connect_timeout: 5,
-		prepare: false,
-		connection: {
-			application_name: "apple-rag-updates",
-			statement_timeout: 10_000,
-		},
-		transform: { undefined: null },
-		onnotice: () => {},
-	});
-}
 
 function escapeXml(value: string): string {
 	return value
@@ -46,10 +23,6 @@ function escapeXml(value: string): string {
 		.replace(/>/g, "&gt;")
 		.replace(/"/g, "&quot;")
 		.replace(/'/g, "&apos;");
-}
-
-function escapeLike(value: string): string {
-	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 const STALE_EDGE_TTL = 7200;
@@ -61,8 +34,10 @@ async function withEdgeCache(
 	producer: () => Promise<Response>,
 ): Promise<Response> {
 	const cache = typeof caches !== "undefined" ? caches.default : null;
-	const cacheKey = new Request(requestUrl, { method: "GET" });
 	const staleUrl = new URL(requestUrl);
+	staleUrl.searchParams.delete("__stale");
+	staleUrl.searchParams.set("__format", "calendar-cursor");
+	const cacheKey = new Request(staleUrl, { method: "GET" });
 	staleUrl.searchParams.set("__stale", "1");
 	const staleKey = new Request(staleUrl.toString(), { method: "GET" });
 
@@ -155,7 +130,7 @@ app.get("/summary", async (c) => {
 		SUMMARY_TTL,
 		(p) => c.executionCtx.waitUntil(p),
 		async () => {
-			const sql = createPgClient(c.env);
+			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const [
 					latestRunRows,
@@ -188,7 +163,7 @@ app.get("/summary", async (c) => {
 							sweep_runs_24h: number;
 						}[]
 					>`
-					SELECT COALESCE(SUM(claimed), 0)::int AS scanned_24h,
+					SELECT COALESCE(SUM(updated+unchanged+deleted), 0)::int AS scanned_24h,
 					       COALESCE(SUM(not_modified), 0)::int AS not_modified_24h,
 					       COUNT(*) FILTER (WHERE sweep_source = 'radar')::int AS radar_runs_24h,
 					       COUNT(*) FILTER (WHERE sweep_source = 'sweep')::int AS sweep_runs_24h
@@ -198,7 +173,7 @@ app.get("/summary", async (c) => {
 					sql<{ changed_24h: number; changed_7d: number }[]>`
 					SELECT COUNT(*) FILTER (WHERE detected_at >= now() - interval '24 hours')::int AS changed_24h,
 					       COUNT(*) FILTER (WHERE detected_at >= now() - interval '7 days')::int AS changed_7d
-					FROM doc_change_events
+ FROM doc_change_events WHERE detected_at>=now()-interval '7 days'
 				`,
 					sql<{ framework: string; count: number }[]>`
 					SELECT framework, COUNT(*)::int AS count
@@ -296,92 +271,43 @@ app.get("/summary", async (c) => {
 });
 
 app.get("/feed", async (c) => {
-	const rawFramework = c.req.query("framework")?.trim() || null;
-	const rawKind = c.req.query("kind")?.trim() || null;
-	const kind = rawKind && VALID_KINDS.has(rawKind) ? (rawKind as DocChangeKind) : null;
-	const significance = c.req.query("significance")?.trim() || "important";
-	const days = Math.min(90, Math.max(1, Number.parseInt(c.req.query("days") || "30", 10) || 30));
-	const q = c.req.query("q")?.trim().slice(0, 120) || null;
-	const limit = Math.min(50, Math.max(1, Number.parseInt(c.req.query("limit") || "25", 10) || 25));
-	const offset = Math.min(
-		5000,
-		Math.max(0, Number.parseInt(c.req.query("offset") || "0", 10) || 0),
-	);
-
-	const shouldCache = !q && offset === 0;
-	const runQuery = async (): Promise<Response> => {
-		const sql = createPgClient(c.env);
-		try {
-			const cutoff = new Date(Date.now() - days * 86_400_000);
-			const sigValues =
-				significance === "all"
-					? ["high", "medium", "low"]
-					: significance === "high"
-						? ["high"]
-						: significance === "medium"
-							? ["medium"]
-							: significance === "low"
-								? ["low"]
-								: ["high", "medium"];
-			const likePattern = q ? `%${escapeLike(q)}%` : null;
-
-			const [countRows, events] = await Promise.all([
-				sql<{ total: number }[]>`
-					SELECT COUNT(*)::int AS total
-					FROM doc_change_events
-					WHERE detected_at >= ${cutoff}
-					  AND significance = ANY(${sigValues}::text[])
-					  AND (${rawFramework}::text IS NULL OR framework = ${rawFramework})
-					  AND (${kind}::text IS NULL OR change_kind = ${kind})
-					  AND (
-						${likePattern}::text IS NULL
-						OR title ILIKE ${likePattern} ESCAPE '\'
-						OR framework ILIKE ${likePattern} ESCAPE '\'
-						OR summary ILIKE ${likePattern} ESCAPE '\'
-						OR url ILIKE ${likePattern} ESCAPE '\'
-					  )
-				`,
-				sql<DocChangeEventItem[]>`
-					SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-					       sweep_source, summary, change_flags, diff_snippet, source_modified_at, detected_at
-					FROM doc_change_events
-					WHERE detected_at >= ${cutoff}
-					  AND significance = ANY(${sigValues}::text[])
-					  AND (${rawFramework}::text IS NULL OR framework = ${rawFramework})
-					  AND (${kind}::text IS NULL OR change_kind = ${kind})
-					  AND (
-						${likePattern}::text IS NULL
-						OR title ILIKE ${likePattern} ESCAPE '\'
-						OR framework ILIKE ${likePattern} ESCAPE '\'
-						OR summary ILIKE ${likePattern} ESCAPE '\'
-						OR url ILIKE ${likePattern} ESCAPE '\'
-					  )
-					ORDER BY detected_at DESC, id DESC
-					LIMIT ${limit}
-					OFFSET ${offset}
-				`,
-			]);
-
-			const total = countRows[0]?.total ?? 0;
-			return new Response(
-				JSON.stringify({
-					success: true,
-					data: {
-						events,
-						total,
-						has_more: offset + events.length < total,
-					},
-				}),
-				{
-					headers: {
-						"Content-Type": "application/json; charset=utf-8",
-						"Cache-Control": shouldCache
-							? `public, max-age=${FEED_TTL}, s-maxage=${FEED_TTL}, stale-while-revalidate=60`
-							: "no-store",
-					},
+	const parsed = feedQuery.safeParse(c.req.query());
+	if (!parsed.success)
+		return c.json(
+			{
+				success: false,
+				error: {
+					code: ApiErrorCode.INVALID_REQUEST,
+					message: "Invalid filters. Use the returned cursor to load another page.",
 				},
-			);
+			},
+			400,
+		);
+	const shouldCache = !parsed.data.q && !parsed.data.cursor;
+	const runQuery = async () => {
+		const sql = openReportDatabase(c.env, "updates");
+		try {
+			const data = await loadUpdateFeed(sql, parsed.data, c.env.JWT_SECRET);
+			return new Response(JSON.stringify({ success: true, data }), {
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Cache-Control": shouldCache
+						? `public, max-age=${FEED_TTL}, s-maxage=${FEED_TTL}, stale-while-revalidate=60`
+						: "no-store",
+				},
+			});
 		} catch (error) {
+			if (error instanceof InvalidFeedCursor)
+				return c.json(
+					{
+						success: false,
+						error: {
+							code: ApiErrorCode.INVALID_REQUEST,
+							message: "Restart this listing with the current filters.",
+						},
+					},
+					400,
+				);
 			console.error(
 				`Updates feed query failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -411,7 +337,7 @@ app.get("/digests", async (c) => {
 		SUMMARY_TTL,
 		(p) => c.executionCtx.waitUntil(p),
 		async () => {
-			const sql = createPgClient(c.env);
+			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const digests = await sql<DocChangeDigest[]>`
 				SELECT id::int, period_type, period_key, window_start, window_end, status,
@@ -453,7 +379,7 @@ app.get("/rss.xml", async (c) => {
 		SYNDICATION_TTL,
 		(p) => c.executionCtx.waitUntil(p),
 		async () => {
-			const sql = createPgClient(c.env);
+			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const [digests, events] = await Promise.all([
 					sql<DocChangeDigest[]>`
@@ -465,7 +391,7 @@ app.get("/rss.xml", async (c) => {
 					`,
 					sql<DocChangeEventItem[]>`
 						SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-						       sweep_source, summary, change_flags, diff_snippet, source_modified_at, detected_at
+						       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
 						FROM doc_change_events
 						WHERE significance IN ('high', 'medium')
 						ORDER BY detected_at DESC, id DESC
@@ -500,7 +426,7 @@ app.get("/feed.json", async (c) => {
 		SYNDICATION_TTL,
 		(p) => c.executionCtx.waitUntil(p),
 		async () => {
-			const sql = createPgClient(c.env);
+			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const [digests, events] = await Promise.all([
 					sql<DocChangeDigest[]>`
@@ -512,7 +438,7 @@ app.get("/feed.json", async (c) => {
 					`,
 					sql<DocChangeEventItem[]>`
 						SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-						       sweep_source, summary, change_flags, diff_snippet, source_modified_at, detected_at
+						       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
 						FROM doc_change_events
 						WHERE significance IN ('high', 'medium')
 						ORDER BY detected_at DESC, id DESC

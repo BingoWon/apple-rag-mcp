@@ -117,7 +117,11 @@ export default function PrivacyPolicyContent() {
 					</p>
 					<ul className="list-disc pl-6 space-y-2 mb-0">
 						<li>Account information: Until you delete your account</li>
-						<li>Usage logs: 90 days for operational purposes</li>
+						<li>
+							We keep detailed tool usage logs for 90 days. For longer-term reporting, we keep daily
+							totals and separate keyed identifiers to count distinct visitors. These statistics
+							exclude IP addresses, search text and requested URLs.
+						</li>
 						<li>Error logs: 30 days for debugging and improvement</li>
 						<li>Security logs: 1 year for security monitoring</li>
 					</ul>

@@ -3,16 +3,15 @@
  * Password-protected access to admin dashboard
  */
 import { IconEye, IconEyeOff, IconShieldCheck } from "@tabler/icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/Button";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { ApiError, api } from "@/lib/api";
-import { ADMIN_SESSION_KEY } from "@/lib/constants";
 
 interface AdminAuthProps {
-	onAuthenticated: () => void;
+	onAuthenticated: (expiresAt: number) => void;
 }
 
 export function AdminAuth({ onAuthenticated }: AdminAuthProps) {
@@ -22,60 +21,29 @@ export function AdminAuth({ onAuthenticated }: AdminAuthProps) {
 	const [error, setError] = useState("");
 	const [isLoading, setIsLoading] = useState(false);
 
-	const verifyStoredPassword = useCallback(
-		async (_storedPassword: string) => {
-			try {
-				// Test the stored password using the zero-DB admin health endpoint
-				await api.verifyAdminSession();
-				onAuthenticated();
-			} catch (_error) {
-				// Invalid stored password, clear it
-				localStorage.removeItem(ADMIN_SESSION_KEY);
-			}
-		},
-		[onAuthenticated],
-	);
-
-	// Check if already authenticated
-	useEffect(() => {
-		const storedPassword = localStorage.getItem(ADMIN_SESSION_KEY);
-		if (storedPassword) {
-			// Verify stored password with backend
-			verifyStoredPassword(storedPassword);
-		}
-	}, [
-		// Verify stored password with backend
-		verifyStoredPassword,
-	]);
-
 	const handleSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
 		setIsLoading(true);
 		setError("");
 
 		try {
-			// Store password permanently for API call
-			localStorage.setItem(ADMIN_SESSION_KEY, password);
-
-			// Verify password against the zero-DB admin endpoint
-			await api.verifyAdminSession();
-
-			// If successful, authenticate
-			onAuthenticated();
+			const { data } = await api.loginAdmin(password);
+			if (!data) throw Error("Missing admin session");
+			onAuthenticated(data.expires_at);
 		} catch (error) {
-			// Clear invalid password from storage
-			localStorage.removeItem(ADMIN_SESSION_KEY);
-
-			// Handle authentication error
-			if (error instanceof ApiError && error.status === 401) {
-				setError(t("admin.auth_invalid"));
-			} else {
-				setError(t("admin.auth_failed"));
-			}
+			setError(
+				t(
+					error instanceof ApiError && error.status === 401
+						? "admin.auth_invalid"
+						: error instanceof ApiError && error.status === 429
+							? "admin.auth_limited"
+							: "admin.auth_failed",
+				),
+			);
+		} finally {
 			setPassword("");
+			setIsLoading(false);
 		}
-
-		setIsLoading(false);
 	};
 
 	return (

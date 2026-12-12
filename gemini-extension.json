@@ -1,6 +1,6 @@
 {
 	"name": "apple-rag",
-	"version": "5.18.0",
+	"version": "5.19.0",
 	"description": "Search official Apple Developer documentation and WWDC transcripts, browse SwiftUI and UIKit topics, and fetch source pages via remote MCP.",
 	"mcpServers": {
 		"apple-rag-mcp": {

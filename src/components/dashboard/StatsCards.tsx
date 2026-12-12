@@ -18,14 +18,14 @@ import type { UpdatesSummaryResponse } from "../../../shared/doc-updates";
 
 const metrics = [
 	{
-		field: "docs_total",
+		field: "indexed_docs",
 		label: "stats_doc_pages",
 		icon: IconFileText,
 		color: "#9595ff",
 		url: "https://developer.apple.com/documentation",
 	},
 	{
-		field: "videos_total",
+		field: "indexed_wwdc",
 		label: "stats_wwdc_videos",
 		icon: IconVideo,
 		color: "#fca147",
@@ -74,6 +74,10 @@ export default function StatsCards() {
 			.catch(() => {
 				if (!controller.signal.aborted) setData(null);
 			});
+		return () => controller.abort();
+	}, [data]);
+	useEffect(() => {
+		const controller = new AbortController();
 		api
 			.getUpdatesSummary(controller.signal)
 			.then(({ success, data }) => {
@@ -81,7 +85,7 @@ export default function StatsCards() {
 			})
 			.catch(() => {});
 		return () => controller.abort();
-	}, [data]);
+	}, []);
 	const locale = i18n.resolvedLanguage ?? "en";
 	const isZh = locale.startsWith("zh");
 	const activeDigest = pulse?.latest_daily ?? pulse?.latest_weekly ?? null;

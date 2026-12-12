@@ -1,9 +1,19 @@
 import { createRoute, z } from "@hono/zod-openapi";
+import { embeddingAttempts } from "../../../../shared/embedding-attempt";
 import { TOOL_OUTCOMES, type ToolOutcome } from "../../../../shared/tool-outcomes.js";
 import { logger } from "../../utils/logger";
 import { createOpenAPIApp } from "../../utils/openapi";
 import { logConditions, logQuerySchema } from "./log-query.js";
 import { adminUserSchema, withAdminUsers } from "./user-identity";
+
+// Resolve only the current page of requests via idx_model_usage_request.
+// Raw provider messages and any upstream payloads stay out of the API.
+const attemptsSql = `,(SELECT json_group_array(json_object(
+ 'provider',provider,'attempt',attempt_no,'outcome',attempt_outcome,
+ 'http_status',http_status,'timeout_ms',timeout_ms,'elapsed_ms',elapsed_ms))
+ FROM (SELECT provider,attempt_no,attempt_outcome,http_status,timeout_ms,elapsed_ms
+ FROM model_usage_events WHERE request_id=search_logs.request_id AND category='embedding'
+ AND attempt_no IS NOT NULL AND timeout_ms IS NOT NULL AND elapsed_ms IS NOT NULL AND attempt_outcome IS NOT NULL AND provider IS NOT NULL ORDER BY attempt_no)) AS embedding_attempts`;
 
 export function resultLogs(kind: "search" | "browse") {
 	const table = kind === "browse" ? "browse_logs" : "search_logs";
@@ -23,6 +33,7 @@ export function resultLogs(kind: "search" | "browse") {
 		requested_url: z.string().optional(),
 		requested_query: z.string().optional(),
 		actual_query: z.string().optional(),
+		embedding_attempts: embeddingAttempts.optional(),
 		result_count: z.number(),
 		response_time_ms: z.number().nullable(),
 		status_code: z.number().nullable(),
@@ -89,7 +100,7 @@ export function resultLogs(kind: "search" | "browse") {
 
 			const logsResult = await c.env.DB.prepare(`
       SELECT id, user_id, ip_address AS user_ip, channel, credential_id, session_id, auth_method, request_id, reported_client, client_name, client_version, ${kind === "search" ? "requested_query, actual_query" : "requested_url"}, result_count,
-             response_time_ms, status_code, error_code AS reason, outcome, country_code, created_at
+             response_time_ms, status_code, error_code AS reason, outcome, country_code, created_at ${kind === "search" ? attemptsSql : ""}
       FROM ${table}${where}
       ORDER BY julianday(created_at) DESC, id DESC
       LIMIT ? OFFSET ?
@@ -113,7 +124,13 @@ export function resultLogs(kind: "search" | "browse") {
 					client_name: row.client_name as string | null,
 					client_version: row.client_version as string | null,
 					...(kind === "search"
-						? { requested_query: requestedQuery, actual_query: actualQuery }
+						? {
+								requested_query: requestedQuery,
+								actual_query: actualQuery,
+								embedding_attempts: embeddingAttempts.parse(
+									JSON.parse(String(row.embedding_attempts ?? "[]")),
+								),
+							}
 						: { requested_url: String(row.requested_url) }),
 					result_count: Number(row.result_count) || 0,
 					response_time_ms: row.response_time_ms == null ? null : Number(row.response_time_ms),

@@ -12,6 +12,7 @@ import { emptyOutcomes, TOOL_OUTCOMES } from "../../../../shared/tool-outcomes.j
 import { MICROSOFT_DECISION_MODEL } from "../../../services/model-usage.js";
 import { logger } from "../../utils/logger";
 import { createOpenAPIApp } from "../../utils/openapi";
+import { resolveSubscriptionState } from "../../utils/subscription";
 
 const app = createOpenAPIApp();
 const HOUR = 3_600_000;
@@ -162,6 +163,8 @@ const statsRoute = createRoute({
 							}),
 							subscriptions: z.object({
 								total: z.number(),
+								paid: z.number(),
+								complimentary: z.number(),
 								pro: z.number(),
 								enterprise: z.number(),
 							}),
@@ -207,17 +210,23 @@ app.openapi(statsRoute, async (c) => {
 		const format = range.bucket === "hour" ? "%Y-%m-%dT%H" : "%Y-%m-%d";
 		const statements = METRICS.map(({ key, table }) => {
 			const isRequest = key === "searches" || key === "fetches" || key === "browses";
+			const source =
+				isRequest && range.bucket === "day"
+					? `(SELECT created_at,channel,outcome,1 calls FROM ${table}
+					UNION ALL SELECT day,channel,outcome,calls FROM usage_daily WHERE tool='${table.split("_")[0]}')`
+					: table;
+			const weight = source === table ? "1" : "calls";
 			const statuses =
 				key === "searches" || key === "fetches" || key === "browses"
 					? TOOL_OUTCOMES.map(
 							(outcome) =>
-								`, SUM(CASE WHEN outcome = '${outcome}' THEN 1 ELSE 0 END) AS ${outcome}`,
+								`, SUM(CASE WHEN outcome = '${outcome}' THEN ${weight} ELSE 0 END) AS ${outcome}`,
 						).join("")
 					: "";
 			// Date-prefix bounds retain index use; julianday handles both ISO and SQLite timestamps.
 			return c.env.DB.prepare(
-				`SELECT strftime('${format}', created_at, '+8 hours') AS bucket, COUNT(*) AS count ${statuses}${isRequest ? ", channel" : ""}
-				 FROM ${table}
+				`SELECT strftime('${format}', created_at, '+8 hours') AS bucket, SUM(${weight}) AS count ${statuses}${isRequest ? ", channel" : ""}
+				 FROM ${source}
 				 WHERE created_at >= ? AND created_at < ?
 				   AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
 				 GROUP BY bucket${isRequest ? ", channel" : ""} ORDER BY bucket`,
@@ -225,9 +234,9 @@ app.openapi(statsRoute, async (c) => {
 		});
 		const newAnonymousQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM tool_activity WHERE user_id LIKE 'anon\\_%' ESCAPE '\\'
+				SELECT user_id, created_at FROM usage_activity WHERE user_id LIKE 'anon\\_%' ESCAPE '\\'
 			), first_seen AS (
-				SELECT user_id, MIN(created_at) AS first_seen FROM all_logs GROUP BY user_id
+				SELECT user_id, MIN(julianday(created_at)) AS first_seen FROM all_logs GROUP BY user_id
 			)
 			SELECT CASE
 					WHEN julianday(first_seen) < julianday(?) THEN '__before__'
@@ -240,7 +249,7 @@ app.openapi(statsRoute, async (c) => {
 		).bind(start, end);
 		const activeUsersQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM tool_activity
+				SELECT user_id, created_at FROM usage_activity
 				WHERE created_at >= ? AND created_at < ?
 				  AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
 			)
@@ -251,7 +260,7 @@ app.openapi(statsRoute, async (c) => {
 		).bind(start.slice(0, 10), new Date(range.end + DAY).toISOString().slice(0, 10), start, end);
 		const activeTotalQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM tool_activity
+				SELECT user_id, created_at FROM usage_activity
 				WHERE created_at >= ? AND created_at < ?
 				  AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
 			)
@@ -264,13 +273,8 @@ app.openapi(statsRoute, async (c) => {
 		).bind(start);
 		statements.push(newAnonymousQuery, activeUsersQuery, activeTotalQuery, registeredBaselineQuery);
 		statements.push(
-			c.env.DB.prepare(
-				`SELECT plan_type, COUNT(*) AS count FROM user_subscriptions
-				 WHERE status = 'active' AND plan_type IN ('pro', 'enterprise')
-				   AND (payment_type != 'one_time' OR current_period_end IS NULL
-				        OR julianday(current_period_end) >= julianday(?))
-				 GROUP BY plan_type`,
-			).bind(new Date(now).toISOString()),
+			c.env.DB.prepare(`SELECT plan_type,status,payment_type,current_period_end,price,stripe_subscription_id
+				 FROM user_subscriptions WHERE status='active' AND plan_type IN ('pro','enterprise')`),
 		);
 		const results = await c.env.DB.batch<Record<string, unknown>>(statements);
 		const metrics = {} as AdminDashboardStats["metrics"];
@@ -408,11 +412,15 @@ app.openapi(statsRoute, async (c) => {
 			},
 		};
 
-		const subscriptions = { total: 0, pro: 0, enterprise: 0 };
+		const subscriptions = { total: 0, paid: 0, complimentary: 0, pro: 0, enterprise: 0 };
 		for (const row of results[METRICS.length + 4].results) {
-			if (row.plan_type === "pro" || row.plan_type === "enterprise") {
-				subscriptions[row.plan_type] = Number(row.count) || 0;
-				subscriptions.total += Number(row.count) || 0;
+			const { effectivePlan, entitlementSource } = resolveSubscriptionState(row, now);
+			if (effectivePlan === "hobby") continue;
+			subscriptions.total++;
+			if (entitlementSource === "complimentary") subscriptions.complimentary++;
+			else {
+				subscriptions.paid++;
+				subscriptions[effectivePlan]++;
 			}
 		}
 		const modelCostQuery = c.env.DB.prepare(

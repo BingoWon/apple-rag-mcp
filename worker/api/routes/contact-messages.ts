@@ -170,10 +170,6 @@ app.openapi(submitContactMessageRoute, async (c) => {
 			.bind(messageId, userIdValue, emailValue, message, ipAddress, now)
 			.run();
 
-		logger.info(
-			`Contact message submitted: ${messageId} from ${email || "anonymous"} (${ipAddress})`,
-		);
-
 		// Send Telegram notification for contact message
 		try {
 			const truncatedMessage = message.length > 200 ? `${message.substring(0, 200)}...` : message;
@@ -315,8 +311,6 @@ app.openapi(getMyRepliesRoute, async (c) => {
 		)
 			.bind(userId)
 			.all();
-
-		logger.info(`User ${userId} has ${unreadMessages.results?.length || 0} unread replies`);
 
 		const unreadRows = ((unreadMessages.results ?? []) as Record<string, unknown>[]).map(
 			(row) =>
@@ -470,8 +464,6 @@ app.openapi(markMessageReadRoute, async (c) => {
 		await c.env.DB.prepare(`UPDATE contact_messages SET user_read_at = ? WHERE id = ?`)
 			.bind(now, messageId)
 			.run();
-
-		logger.info(`User ${userId} marked message ${messageId} as read`);
 
 		return c.json(
 			{
@@ -628,10 +620,6 @@ app.openapi(getMessageHistoryRoute, async (c) => {
 		)
 			.bind(...bindings, limit, offset)
 			.all();
-
-		logger.info(
-			`User ${userId} retrieved message history: ${messages.results?.length || 0} of ${total}`,
-		);
 
 		const messageRows = ((messages.results ?? []) as Record<string, unknown>[]).map(
 			(row) =>

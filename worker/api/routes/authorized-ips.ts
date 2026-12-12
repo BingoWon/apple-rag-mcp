@@ -38,7 +38,7 @@ app.get("/", async (c) => {
 		});
 	} catch (error) {
 		await logger.error(
-			`Failed to list authorized IPs for user ${user.id}: ${error instanceof Error ? error.message : String(error)}`,
+			`Failed to list authorized IPs: ${error instanceof Error ? error.message : String(error)}`,
 		);
 
 		return c.json(
@@ -195,7 +195,7 @@ app.post("/", async (c) => {
 		}
 
 		await logger.error(
-			`Failed to create authorized IP for user ${user.id}: ${error instanceof Error ? error.message : String(error)}`,
+			`Failed to create authorized IP: ${error instanceof Error ? error.message : String(error)}`,
 		);
 
 		return c.json(
@@ -288,7 +288,7 @@ app.put("/:id", async (c) => {
 		});
 	} catch (error) {
 		await logger.error(
-			`Failed to update authorized IP ${id} for user ${user.id}: ${error instanceof Error ? error.message : String(error)}`,
+			`Failed to update authorized IP: ${error instanceof Error ? error.message : String(error)}`,
 		);
 
 		return c.json(
@@ -335,7 +335,7 @@ app.delete("/:id", async (c) => {
 		});
 	} catch (error) {
 		await logger.error(
-			`Failed to delete authorized IP ${id} for user ${user.id}: ${error instanceof Error ? error.message : String(error)}`,
+			`Failed to delete authorized IP: ${error instanceof Error ? error.message : String(error)}`,
 		);
 
 		return c.json(

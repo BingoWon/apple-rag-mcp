@@ -15,7 +15,7 @@ export async function createServices(
 	try {
 		const rag = new RAGService(createAppConfig(env), env, ctx, channel);
 		const rateLimit = new RateLimitService(env.DB);
-		const logger = new ToolCallLogger(env.DB, ctx);
+		const logger = new ToolCallLogger(env.DB, ctx, env.JWT_SECRET);
 
 		return {
 			rag,

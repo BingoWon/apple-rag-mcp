@@ -28,9 +28,9 @@
 
 <br>
 
-| `376,000+` | `1,880+` | `395,000+` | `每 5 分钟` |
+| `376,000+` | `1,400+` | `395,000+` | `每 5 分钟` |
 | :---: | :---: | :---: | :---: |
-| **Apple 官方文档页** | **WWDC 开发者视频** | **已索引向量分块** | **[实时文档动态雷达](https://apple-rag.com/updates)** |
+| **Apple 官方文档页** | **WWDC 视频文字稿** | **已索引向量分块** | **[文档分批巡检间隔](https://apple-rag.com/updates)** |
 
 </div>
 
@@ -138,7 +138,7 @@ MCP 与 CLI 提供完全一致的精简工具集，帮助智能体按需获取�
 ## 为什么选择 Apple RAG
 
 - **混合检索 + 决策模型重排** — 将精确符号/全文检索与 2560 维 `pgvector` 语义召回合并，再由 [<img src="./public/typesafe-logo.webp" alt="" width="15" height="15"> **Jev**](https://typesafe.ai/) 结合查询中的 API、平台与系统版本要求进行相关性排序；中国大陆流量自动路由至 ZenMux 上的 Microsoft Decision 1.1，并在主模型不可用时由 Qwen 自动兜底。
-- **Apple Docs Pulse 实时文档雷达** — 每 5 分钟通过 `ETag` 巡检框架入口与发布说明，自动记录结构化 Diff、废弃接口与 Beta 变动，每日/每周生成双语 AI 趋势研报并开放 RSS / JSON 订阅，随时在 [**apple-rag.com/updates**](https://apple-rag.com/updates) 验证数据新鲜度。
+- **Apple Docs Pulse 实时文档雷达** — 每 5 分钟通过 `ETag` 巡检一批框架入口与发布说明，自动记录结构化 Diff、废弃接口与 Beta 变动，每日/每周生成双语 AI 趋势研报并开放 RSS / JSON 订阅，随时在 [**apple-rag.com/updates**](https://apple-rag.com/updates) 验证数据新鲜度。
 - **四级回退网页读取（`fetch`）** — 按「已索引语料 → 新鲜缓存 → Apple 官方 DocC JSON → 实时正文提取」逐级读取，明确标注内容来源与读取路径，并确保站外网页绝不污染 Apple 官方搜索索引。
 - **全客户端协议兼容与凭据隔离** — 原生支持无状态 MCP `2026-07-28`，同时保留旧版 `initialize` 握手兼容，确保 Cursor、Claude Code、Codex、VS Code 等开箱即用。MCP 令牌、授权 IP、CLI 设备会话与自动化密钥各自独立可撤销，并共享同一份账号额度。
 

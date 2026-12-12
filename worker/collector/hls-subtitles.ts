@@ -1,8 +1,15 @@
+import { readText } from "../shared/read-text";
+
 const HLS_FETCH_TIMEOUT_MS = 20_000;
 const HLS_TOTAL_TIMEOUT_MS = 120_000;
 const HLS_SEGMENT_CONCURRENCY = 3;
-// Keep subtitle fetches comfortably under Cloudflare Workers' 1,000 subrequest invocation limit.
-const HLS_MAX_SEGMENTS = 400;
+// Checkpoint between invocations to bound request time and keep long videos
+// from starving the documentation queue. Partial text is never indexed.
+export interface SubtitleProgress {
+	playlist: string;
+	next: number;
+	cues: string[];
+}
 
 interface HlsSubtitleTrack {
 	readonly uri: string;
@@ -13,6 +20,8 @@ interface HlsSubtitleTrack {
 
 interface FetchHlsSubtitleOptions {
 	readonly fetcher?: typeof fetch;
+	readonly previous?: SubtitleProgress | null;
+	readonly segmentLimit?: number;
 	readonly timeoutMs?: number;
 	readonly totalTimeoutMs?: number;
 	readonly concurrency?: number;
@@ -123,7 +132,7 @@ export function extractWebVttCues(webVtt: string): string[] {
 export async function fetchHlsSubtitleText(
 	masterPlaylistUrl: string,
 	options: FetchHlsSubtitleOptions = {},
-): Promise<string> {
+): Promise<string | SubtitleProgress> {
 	const fetcher = options.fetcher ?? fetch;
 	const timeoutMs = options.timeoutMs ?? HLS_FETCH_TIMEOUT_MS;
 	const totalTimeoutMs = options.totalTimeoutMs ?? HLS_TOTAL_TIMEOUT_MS;
@@ -156,21 +165,29 @@ export async function fetchHlsSubtitleText(
 	if (segmentUrls.length === 0) {
 		throw new HlsSubtitleUnavailableError("HLS subtitle playlist contains no media segments");
 	}
-	if (segmentUrls.length > HLS_MAX_SEGMENTS) {
-		throw new Error(
-			`HLS subtitle playlist exceeds ${HLS_MAX_SEGMENTS} segments: ${segmentUrls.length}`,
-		);
-	}
-
-	const segmentTexts = await mapWithConcurrency(segmentUrls, concurrency, fetchBeforeDeadline);
-	const cues = segmentTexts.flatMap(extractWebVttCues);
-	const deduplicated = cues.filter((cue, index) => index === 0 || cue !== cues[index - 1]);
-
-	if (deduplicated.length === 0) {
-		throw new HlsSubtitleUnavailableError("HLS subtitle segments contain no cues");
-	}
-
-	return deduplicated.join(" ");
+	const hash = await crypto.subtle.digest(
+		"SHA-256",
+		new TextEncoder().encode(subtitlePlaylistUrl + "\n" + subtitlePlaylist),
+	);
+	const playlist = btoa(String.fromCharCode(...new Uint8Array(hash)));
+	const saved = options.previous?.playlist === playlist ? options.previous : null;
+	const start = saved?.next ?? 0;
+	const end = Math.min(segmentUrls.length, start + Math.max(1, options.segmentLimit ?? 180));
+	const segments = await mapWithConcurrency(
+		segmentUrls.slice(start, end),
+		concurrency,
+		async (url) => {
+			const body = await fetchBeforeDeadline(url);
+			if (!/^\s*WEBVTT\b/i.test(body)) throw Error("Invalid WebVTT subtitle segment");
+			return extractWebVttCues(body);
+		},
+	);
+	const cues = saved?.cues.slice() ?? [];
+	for (const segment of segments)
+		for (const cue of segment) if (cue !== cues.at(-1)) cues.push(cue);
+	if (end < segmentUrls.length) return { playlist, next: end, cues };
+	if (!cues.length) throw new HlsSubtitleUnavailableError("HLS subtitle segments contain no cues");
+	return cues.join(" ");
 }
 
 function parseSubtitleTrack(line: string): HlsSubtitleTrack | null {
@@ -206,10 +223,11 @@ async function fetchText(fetcher: typeof fetch, url: string, timeoutMs: number):
 	});
 
 	if (!response.ok) {
-		throw new Error(`HLS subtitle request failed: HTTP ${response.status} ${url}`);
+		await response.body?.cancel();
+		throw new Error(`HLS subtitle request failed: HTTP ${response.status}`);
 	}
 
-	return await response.text();
+	return readText(response);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -219,11 +237,17 @@ async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
 	const results = new Array<R>(items.length);
 	let nextIndex = 0;
+	let failed = false;
 
 	async function worker(): Promise<void> {
-		while (nextIndex < items.length) {
+		while (!failed && nextIndex < items.length) {
 			const index = nextIndex++;
-			results[index] = await operation(items[index]!);
+			try {
+				results[index] = await operation(items[index]!);
+			} catch (error) {
+				failed = true;
+				throw error;
+			}
 		}
 	}
 

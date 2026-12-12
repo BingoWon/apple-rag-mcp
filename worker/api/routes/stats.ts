@@ -1,5 +1,5 @@
-import postgres from "postgres";
 import { readCorpusStats } from "../../shared/corpus-stats.js";
+import { openReportDatabase } from "../../shared/postgres-client";
 import {
 	isTransientPostgresConnectionError,
 	retryTransientPostgres,
@@ -14,7 +14,7 @@ const STALE_CACHE_TTL_SECONDS = 7200;
 function createCacheKey(requestUrl: string, stale = false): Request {
 	const url = new URL(requestUrl);
 	url.pathname = "/api/stats/corpus";
-	url.search = stale ? "?metrics=coverage&stale=1" : "?metrics=coverage";
+	url.search = stale ? "?metrics=indexed&stale=1" : "?metrics=indexed";
 	return new Request(url.toString(), { method: "GET" });
 }
 
@@ -40,24 +40,7 @@ app.get("/corpus", async (c) => {
 	}
 
 	const queryStats = async () => {
-		const sql = postgres({
-			host: c.env.RAG_DB_HOST,
-			port: Number.parseInt(c.env.RAG_DB_PORT || "5432", 10),
-			database: c.env.RAG_DB_DATABASE,
-			username: c.env.RAG_DB_USER,
-			password: c.env.RAG_DB_PASSWORD || "",
-			ssl: c.env.RAG_DB_SSLMODE !== "disable",
-			max: 1,
-			idle_timeout: 10,
-			connect_timeout: 5,
-			prepare: false,
-			connection: {
-				application_name: "apple-rag-stats",
-				statement_timeout: 10_000,
-			},
-			transform: { undefined: null },
-			onnotice: () => {},
-		});
+		const sql = openReportDatabase(c.env, "stats");
 		try {
 			return await readCorpusStats(sql);
 		} finally {

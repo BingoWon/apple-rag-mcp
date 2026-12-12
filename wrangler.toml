@@ -33,6 +33,7 @@ migrations_dir = "migrations"
 [observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 [triggers]
 crons = ["*/5 * * * *", "7 * * * *"]

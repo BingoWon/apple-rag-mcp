@@ -4,8 +4,10 @@
  */
 import { createRoute, z } from "@hono/zod-openapi";
 import { activitySchema, usagePeriod } from "../../../shared/tool-activity";
+import { visitorKey } from "../../services/usage-retention";
 import { ApiErrorCode } from "../constants/error-codes";
 import { authMiddleware } from "../middleware/auth";
+import { closePendingCheckout } from "../services/stripe-checkout";
 import type { User } from "../types";
 import { accountActivity } from "../utils/activity";
 import { logger } from "../utils/logger";
@@ -269,7 +271,7 @@ app.put("/profile", authMiddleware, async (c) => {
 		});
 	} catch (error) {
 		await logger.error(
-			`Failed to update user profile for ${user.id}: ${error instanceof Error ? error.message : "Unknown error"}`,
+			`Failed to update user profile: ${error instanceof Error ? error.message : "Unknown error"}`,
 		);
 
 		return c.json(
@@ -318,6 +320,17 @@ const deleteAccountRoute = createRoute({
 			},
 			description: "Unauthorized",
 		},
+		409: {
+			description: "Checkout or billing status changed",
+			content: {
+				"application/json": {
+					schema: z.object({
+						success: z.boolean(),
+						error: z.object({ code: z.string(), message: z.string() }),
+					}),
+				},
+			},
+		},
 		500: {
 			content: {
 				"application/json": {
@@ -340,19 +353,30 @@ app.openapi(deleteAccountRoute, async (c) => {
 	const user = c.get("user") as User;
 
 	try {
+		const pending = () =>
+			c.json(
+				{
+					success: false,
+					error: {
+						code: "BILLING_PENDING",
+						message: "Check your payment status before deleting this account.",
+					},
+				},
+				409,
+			);
+		// Compare the original revision again in the final atomic delete. A new
+		// checkout can start and finish while Stripe's cancellation is in flight.
 		const subscription = await c.env.DB.prepare(
-			`SELECT payment_type, status, stripe_subscription_id
+			`SELECT payment_type, status, stripe_subscription_id, billing_revision
 			 FROM user_subscriptions
 			 WHERE user_id = ?`,
 		)
 			.bind(user.id)
 			.first();
 
-		if (
-			subscription?.payment_type === "subscription" &&
-			subscription.stripe_subscription_id &&
-			subscription.status !== "canceled"
-		) {
+		if (!(await closePendingCheckout(c.env, user.id))) return pending();
+
+		if (subscription?.payment_type === "subscription" && subscription.stripe_subscription_id) {
 			try {
 				await createStripeClient(c.env.STRIPE_SECRET_KEY).subscriptions.cancel(
 					String(subscription.stripe_subscription_id),
@@ -375,11 +399,22 @@ app.openapi(deleteAccountRoute, async (c) => {
 			}
 		}
 
-		await c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id).run();
-
-		logger.info(
-			`User account and all associated data deleted successfully: ${user.id} (${user.email})`,
+		const remove = c.env.DB.prepare(`DELETE FROM users WHERE id=?
+			AND NOT EXISTS(SELECT 1 FROM checkout_attempts WHERE user_id=users.id)
+			AND (SELECT billing_revision FROM user_subscriptions WHERE user_id=users.id) IS ?
+			AND (SELECT stripe_subscription_id FROM user_subscriptions WHERE user_id=users.id) IS ?
+			RETURNING id`).bind(
+			user.id,
+			subscription?.billing_revision ?? null,
+			subscription?.stripe_subscription_id ?? null,
 		);
+		const [deleted] = await c.env.DB.batch([
+			remove,
+			c.env.DB.prepare(
+				"DELETE FROM usage_visitors WHERE visitor_key=? AND NOT EXISTS(SELECT 1 FROM users WHERE id=?)",
+			).bind(await visitorKey(c.env.JWT_SECRET, user.id), user.id),
+		]);
+		if (!deleted.results.length) return pending();
 
 		return c.json(
 			{
@@ -392,7 +427,7 @@ app.openapi(deleteAccountRoute, async (c) => {
 		);
 	} catch (error) {
 		await logger.error(
-			`Failed to delete user account for ${user.id}: ${error instanceof Error ? error.message : "Unknown error"}`,
+			`Failed to delete user account: ${error instanceof Error ? error.message : "Unknown error"}`,
 		);
 
 		return c.json(

@@ -1,5 +1,6 @@
-import { IconHome, IconLayoutDashboard } from "@tabler/icons-react";
-import { useEffect, useState } from "react";
+import { IconHome, IconLayoutDashboard, IconLogout } from "@tabler/icons-react";
+import { useEffect, useRef, useState } from "react";
+import toast from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { AdminAuth } from "@/components/admin/AdminAuth";
@@ -8,7 +9,7 @@ import { Button } from "@/components/ui/Button";
 import { LanguageSwitcher } from "@/components/ui/LanguageSwitcher";
 import { LoaderFive } from "@/components/ui/loader";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
-import { ADMIN_SESSION_KEY } from "@/lib/constants";
+import { api } from "@/lib/api";
 import { TOOL_KINDS } from "../../../shared/tool-activity";
 
 const adminNavItems = [
@@ -29,32 +30,68 @@ const adminNavItems = [
 export function AdminLayout() {
 	const { t } = useTranslation();
 	const { pathname } = useLocation();
-	const [isAuthenticated, setIsAuthenticated] = useState(false);
-	const [isLoading, setIsLoading] = useState(true);
+	const [expiresAt, setExpiresAt] = useState<number | null>();
+	const [signingOut, setSigningOut] = useState(false);
+	const sync = useRef<BroadcastChannel | null>(null);
+	const pending = useRef<AbortController | null>(null);
 
 	useEffect(() => {
-		const adminPassword = localStorage.getItem(ADMIN_SESSION_KEY);
-		setIsAuthenticated(!!adminPassword);
-		setIsLoading(false);
-
-		const handleAuthExpired = () => {
-			setIsAuthenticated(false);
+		const verify = () => {
+			pending.current?.abort();
+			pending.current = new AbortController();
+			const { signal } = pending.current;
+			api
+				.adminSession(signal)
+				.then(({ data }) => {
+					if (!signal.aborted) setExpiresAt(data?.expires_at ?? null);
+				})
+				.catch(() => {
+					if (!signal.aborted) setExpiresAt(null);
+				});
 		};
-		const handleStorage = (event: StorageEvent) => {
-			if (event.key === ADMIN_SESSION_KEY) {
-				setIsAuthenticated(Boolean(event.newValue));
-			}
-		};
-
-		window.addEventListener("admin-auth-expired", handleAuthExpired);
-		window.addEventListener("storage", handleStorage);
+		const channel = new BroadcastChannel("admin-session");
+		sync.current = channel;
+		channel.onmessage = verify;
+		window.addEventListener("admin-auth-expired", verify);
+		window.addEventListener("pageshow", verify);
+		verify();
 		return () => {
-			window.removeEventListener("admin-auth-expired", handleAuthExpired);
-			window.removeEventListener("storage", handleStorage);
+			pending.current?.abort();
+			sync.current = null;
+			channel.close();
+			window.removeEventListener("admin-auth-expired", verify);
+			window.removeEventListener("pageshow", verify);
 		};
 	}, []);
 
-	if (isLoading) {
+	useEffect(() => {
+		if (!expiresAt) return;
+		const timer = window.setTimeout(
+			() => setExpiresAt(null),
+			Math.max(0, expiresAt * 1000 - Date.now()),
+		);
+		return () => window.clearTimeout(timer);
+	}, [expiresAt]);
+
+	function sessionChanged(expiry: number | null) {
+		pending.current?.abort();
+		setExpiresAt(expiry);
+		sync.current?.postMessage("changed");
+	}
+
+	async function logout() {
+		setSigningOut(true);
+		try {
+			await api.logoutAdmin();
+			sessionChanged(null);
+		} catch {
+			toast.error(t("nav.logout_error"));
+		} finally {
+			setSigningOut(false);
+		}
+	}
+
+	if (expiresAt === undefined) {
 		return (
 			<div className="min-h-dvh bg-background flex items-center justify-center">
 				<LoaderFive text={t("admin.loading")} />
@@ -62,8 +99,8 @@ export function AdminLayout() {
 		);
 	}
 
-	if (!isAuthenticated) {
-		return <AdminAuth onAuthenticated={() => setIsAuthenticated(true)} />;
+	if (!expiresAt) {
+		return <AdminAuth onAuthenticated={sessionChanged} />;
 	}
 
 	return (
@@ -111,6 +148,17 @@ export function AdminLayout() {
 								<IconLayoutDashboard aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
 								<span>{t("admin.back_dashboard")}</span>
 							</Link>
+						</Button>
+						<Button
+							variant="outline"
+							size="icon"
+							className="h-8 w-8"
+							aria-label={t("common.logout")}
+							title={t("common.logout")}
+							disabled={signingOut}
+							onClick={logout}
+						>
+							<IconLogout aria-hidden="true" className="size-4" />
 						</Button>
 					</div>
 				</div>

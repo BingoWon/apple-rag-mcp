@@ -6,9 +6,13 @@ import {
 	fetchHlsSubtitleText,
 	HlsSubtitleUnavailableError,
 	isSupportedVideoPageUrl,
+	type SubtitleProgress,
 } from "./hls-subtitles.js";
-import type { AppleAPIResponse, BatchResult, VideoContent } from "./types/index.js";
+import type { AppleAPIResponse, BatchResult, DatabaseRecord, VideoContent } from "./types/index.js";
 import { BatchErrorHandler } from "./utils/batch-error-handler.js";
+
+type VideoRecord = Pick<DatabaseRecord, "url" | "subtitle_progress">;
+type VideoResult = BatchResult<VideoContent | SubtitleProgress>;
 
 class AppleAPIClient {
 	private static readonly PERMANENT_ERROR_CODES = [404, 410];
@@ -84,22 +88,27 @@ class AppleAPIClient {
 	/**
 	 * Fetch video transcripts
 	 */
-	async fetchVideos(urls: string[]): Promise<BatchResult<VideoContent>[]> {
-		const results = new Array<BatchResult<VideoContent>>(urls.length);
+	async fetchVideos(records: readonly VideoRecord[]): Promise<VideoResult[]> {
+		const results = new Array<VideoResult>(records.length);
+		if (!records.length) return [];
+		const segmentLimit = Math.min(180, Math.floor(360 / records.length));
 		let nextIndex = 0;
 
 		async function worker(client: AppleAPIClient): Promise<void> {
-			while (nextIndex < urls.length) {
+			while (nextIndex < records.length) {
 				const index = nextIndex++;
-				results[index] = await client.fetchSingleVideo(urls[index]!);
+				results[index] = await client.fetchSingleVideo(records[index]!, segmentLimit);
 			}
 		}
 
-		await Promise.all(Array.from({ length: Math.min(2, urls.length) }, () => worker(this)));
+		await Promise.all(Array.from({ length: Math.min(2, records.length) }, () => worker(this)));
 		return results;
 	}
 
-	private async fetchSingleVideo(videoUrl: string): Promise<BatchResult<VideoContent>> {
+	private async fetchSingleVideo(
+		{ url: videoUrl, subtitle_progress }: VideoRecord,
+		segmentLimit: number,
+	): Promise<VideoResult> {
 		return BatchErrorHandler.safeExecute(videoUrl, async () => {
 			const response = await fetch(videoUrl, {
 				headers: {
@@ -131,7 +140,11 @@ class AppleAPIClient {
 			const hlsSourceUrl = extractHlsSourceUrl(html);
 			if (hlsSourceUrl) {
 				try {
-					const hlsTranscript = await fetchHlsSubtitleText(hlsSourceUrl);
+					const hlsTranscript = await fetchHlsSubtitleText(hlsSourceUrl, {
+						previous: subtitle_progress,
+						segmentLimit,
+					});
+					if (typeof hlsTranscript !== "string") return hlsTranscript;
 					return { title: title || null, content: hlsTranscript };
 				} catch (error) {
 					if (error instanceof HlsSubtitleUnavailableError) {

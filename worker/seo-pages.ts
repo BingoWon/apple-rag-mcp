@@ -1,11 +1,16 @@
-import postgres from "postgres";
 import type {
 	DigestPeriodType,
 	DocChangeDigest,
 	DocChangeEventItem,
 } from "../shared/doc-updates.js";
 import { SITE_ORIGIN, SITE_PAGES, siteStructuredJSON } from "../shared/site.js";
+import { openReportDatabase } from "./shared/postgres-client";
 import type { Env } from "./shared/types.js";
+
+type ListedEvent = Pick<
+	DocChangeEventItem,
+	"url" | "title" | "framework" | "change_kind" | "summary" | "detected_at"
+>;
 
 const SEO_PAGE_TTL = 3600;
 const FRAMEWORK_PAGE_TTL = 900;
@@ -32,7 +37,7 @@ export const CLIENT_GUIDES: readonly ClientGuideSpec[] = [
 		name: "Cursor",
 		clientHeader: "cursor",
 		summary:
-			"Connect Apple RAG to Cursor in one click via remote Streamable HTTP MCP. Search 376,000+ Apple Developer doc pages and 1,880+ WWDC video transcripts without running any local server.",
+			"Connect Apple RAG to Cursor in one click via remote Streamable HTTP MCP. Search 376,000+ Apple Developer doc pages and 1,400+ WWDC video transcripts without running any local server.",
 		bestFor: "iOS, macOS, and SwiftUI developers using Cursor Composer and Agent mode",
 		transportNote:
 			"Supports both modern stateless MCP 2026-07-28 and legacy initialize handshakes required by Cursor.",
@@ -323,7 +328,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 		description:
 			"Objective technical comparison of Apple RAG (hosted hybrid semantic + keyword search with Jev ranking and WWDC transcripts) vs local apple-docs-mcp.",
 		verdict:
-			"Choose local apple-docs-mcp if you want a simple free local script with zero external service. Choose Apple RAG if you want zero local setup, semantic + symbol hybrid retrieval across 376,000+ indexed Apple docs & 1,880+ WWDC transcripts, version-aware reranking, and a live 5-minute documentation change radar.",
+			"Choose local apple-docs-mcp if you want a simple free local script with zero external service. Choose Apple RAG if you want zero local setup, semantic + symbol hybrid retrieval across 376,000+ indexed Apple docs & 1,400+ WWDC transcripts, version-aware reranking, and documentation checks in batches every five minutes.",
 		rows: [
 			{
 				dimension: "Deployment & Setup",
@@ -339,7 +344,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "WWDC Video Transcripts",
-				appleRag: "1,880+ WWDC sessions indexed & chunked alongside official API docs",
+				appleRag: "1,400+ WWDC sessions indexed & chunked alongside official API docs",
 				competitor: "Focused primarily on live documentation endpoint lookups",
 			},
 			{
@@ -351,7 +356,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			{
 				dimension: "Freshness & Change Radar",
 				appleRag:
-					"Continuous 5-minute ETag radar with public diffs, deprecations & RSS at apple-rag.com/updates",
+					"New ETag checks every five minutes, with public diffs, deprecations & RSS at apple-rag.com/updates",
 				competitor: "Live on-demand queries against Apple's site",
 			},
 			{
@@ -380,7 +385,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 		description:
 			"Compare Apple RAG's managed cloud hybrid vector search & WWDC transcripts against Cupertino's offline Swift SQLite FTS5 local documentation crawler.",
 		verdict:
-			"Cupertino excels in air-gapped or fully offline environments where you are willing to crawl and store gigabytes locally. Apple RAG eliminates multi-gigabyte local crawls and adds dense semantic search, Jev decision reranking, WWDC transcripts, and continuous 5-minute updates.",
+			"Cupertino excels in air-gapped or fully offline environments where you are willing to crawl and store gigabytes locally. Apple RAG eliminates multi-gigabyte local crawls and adds dense semantic search, Jev decision reranking, WWDC transcripts, and batched documentation checks every five minutes.",
 		rows: [
 			{
 				dimension: "Disk & Maintenance",
@@ -394,7 +399,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "WWDC Coverage",
-				appleRag: "1,880+ WWDC video transcripts searchable alongside API docs",
+				appleRag: "1,400+ WWDC video transcripts searchable alongside API docs",
 				competitor: "Documentation corpus focus",
 			},
 			{
@@ -441,7 +446,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "WWDC Video Transcripts",
-				appleRag: "1,880+ WWDC video transcripts indexed and searchable",
+				appleRag: "1,400+ WWDC video transcripts indexed and searchable",
 				competitor: "Single documentation page conversion",
 			},
 			{
@@ -451,7 +456,8 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "Documentation Change Tracking",
-				appleRag: "Live 5-minute ETag radar, structured diffs, and RSS at apple-rag.com/updates",
+				appleRag:
+					"Batched ETag checks every five minutes, structured diffs, and RSS at apple-rag.com/updates",
 				competitor: "Not a change-tracking service",
 			},
 		],
@@ -472,7 +478,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 		description:
 			"Why Apple RAG and Apple's official xcrun mcpbridge are designed to work together: cloud Apple Docs & WWDC retrieval paired with local Xcode build/test execution.",
 		verdict:
-			"Apple RAG and Xcode's xcrun mcpbridge are complementary partners, not competitors. Use xcrun mcpbridge to build, test, and preview inside your local Xcode project; pair it with Apple RAG so your agent searches 376,000+ official docs and 1,880+ WWDC transcripts with version-aware reranking before writing code.",
+			"Apple RAG and Xcode's xcrun mcpbridge are complementary partners, not competitors. Use xcrun mcpbridge to build, test, and preview inside your local Xcode project; pair it with Apple RAG so your agent searches 376,000+ official docs and 1,400+ WWDC transcripts with version-aware reranking before writing code.",
 		rows: [
 			{
 				dimension: "Core Responsibility",
@@ -488,13 +494,13 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "WWDC Video Transcripts",
-				appleRag: "1,880+ WWDC talks indexed and ranked for API & migration advice",
+				appleRag: "1,400+ WWDC talks indexed and ranked for API & migration advice",
 				competitor: "Local SDK/project context only",
 			},
 			{
 				dimension: "Cross-Version & Deprecation Radar",
 				appleRag:
-					"Live 5-minute documentation diff radar and deprecation alerts at apple-rag.com/updates",
+					"Batched checks every five minutes with diffs and deprecation alerts at apple-rag.com/updates",
 				competitor: "Bound to the single installed Xcode SDK version",
 			},
 			{
@@ -667,27 +673,6 @@ function escapeXml(value: string): string {
 		.replace(/'/g, "&apos;");
 }
 
-function createPgClient(env: Env) {
-	return postgres({
-		host: env.RAG_DB_HOST,
-		port: Number.parseInt(env.RAG_DB_PORT || "5432", 10),
-		database: env.RAG_DB_DATABASE,
-		username: env.RAG_DB_USER,
-		password: env.RAG_DB_PASSWORD || "",
-		ssl: env.RAG_DB_SSLMODE !== "disable",
-		max: 1,
-		idle_timeout: 10,
-		connect_timeout: 8,
-		prepare: false,
-		connection: {
-			application_name: "apple-rag-seo",
-			statement_timeout: 8_000,
-		},
-		transform: { undefined: null },
-		onnotice: () => {},
-	});
-}
-
 async function withEdgeCache(
 	requestUrl: string,
 	ttlSeconds: number,
@@ -695,7 +680,9 @@ async function withEdgeCache(
 	producer: () => Promise<Response>,
 ): Promise<Response> {
 	const cache = typeof caches !== "undefined" ? caches.default : null;
-	const cacheKey = new Request(requestUrl, { method: "GET" });
+	const target = new URL(requestUrl);
+	target.searchParams.set("__format", "iso-weeks");
+	const cacheKey = new Request(target);
 	if (cache) {
 		const hit = await cache.match(cacheKey);
 		if (hit) return hit;
@@ -825,7 +812,7 @@ footer a{color:var(--muted);margin:0 8px}
   ${options.bodyHtml}
   <section class="cta-box">
     <h2>Keep Your AI Agent Synced With Official Apple Docs</h2>
-    <p>Connect Cursor, Claude Code, Codex, VS Code, or any shell agent to <strong>376,000+ Apple Developer doc pages</strong> and <strong>1,880+ WWDC video transcripts</strong>. Hybrid search + Jev decision reranking. Start free with <strong>30 anonymous calls/week</strong> (no key), <strong>50 calls/week</strong> with a free account, or unlock <strong>50,000 calls/week for $1/week</strong>.</p>
+    <p>Connect Cursor, Claude Code, Codex, VS Code, or any shell agent to <strong>376,000+ Apple Developer doc pages</strong> and <strong>1,400+ WWDC video transcripts</strong>. Hybrid search + Jev decision reranking. Start free with <strong>30 anonymous calls/week</strong> (no key), <strong>50 calls/week</strong> with a free account, or unlock <strong>50,000 calls/week for $1/week</strong>.</p>
     <div class="cta-row">
       <a class="cta-primary" href="/connect?ref=${encodeURIComponent(options.refTag)}">Connect via MCP or CLI →</a>
       <a class="cta-secondary" href="/register?ref=${encodeURIComponent(options.refTag)}">Create Free Account</a>
@@ -895,9 +882,9 @@ export function renderClientGuidePage(slug: string): Response | null {
 
   <div class="grid">
     <div class="stat"><div class="k">Apple Doc Pages</div><div class="v">376,000+</div></div>
-    <div class="stat"><div class="k">WWDC Transcripts</div><div class="v">1,880+</div></div>
+    <div class="stat"><div class="k">WWDC Transcripts</div><div class="v">1,400+</div></div>
     <div class="stat"><div class="k">Tools Exposed</div><div class="v">search · browse · fetch</div></div>
-    <div class="stat"><div class="k">Freshness Radar</div><div class="v">Every 5 min</div></div>
+    <div class="stat"><div class="k">New Radar Batch</div><div class="v">Every 5 min</div></div>
   </div>
 
   <h2>1. Configuration (${escapeHtml(spec.configTitle)})</h2>
@@ -1051,7 +1038,6 @@ export function renderComparisonPage(slug: string): Response | null {
 
 export async function renderDigestPage(
 	env: Env,
-	requestUrl: string,
 	waitUntil: (promise: Promise<unknown>) => void,
 	periodRaw: string,
 	periodKey: string,
@@ -1066,7 +1052,7 @@ export async function renderDigestPage(
 
 	const cacheUrl = `${SITE_ORIGIN}/updates/digest/${period}/${periodKey}`;
 	return withEdgeCache(cacheUrl, SEO_PAGE_TTL, waitUntil, async () => {
-		const sql = createPgClient(env);
+		const sql = openReportDatabase(env, "seo");
 		try {
 			const [digestRows, recentRows] = await Promise.all([
 				sql<DocChangeDigest[]>`
@@ -1088,9 +1074,8 @@ export async function renderDigestPage(
 			const digest = digestRows[0];
 			if (!digest) return new Response("Digest not found", { status: 404 });
 
-			const events = await sql<DocChangeEventItem[]>`
-				SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-				       sweep_source, summary, change_flags, diff_snippet, source_modified_at, detected_at
+			const events = await sql<ListedEvent[]>`
+				SELECT url, framework, title, change_kind, summary, detected_at
 				FROM doc_change_events
 				WHERE detected_at >= ${new Date(digest.window_start)}
 				  AND detected_at < ${new Date(digest.window_end)}
@@ -1250,7 +1235,7 @@ export async function renderDigestPage(
 			);
 		} catch (error) {
 			console.error(
-				`SSR digest page error (${requestUrl}): ${error instanceof Error ? error.message : String(error)}`,
+				`SSR digest page error: ${error instanceof Error ? error.message : String(error)}`,
 			);
 			return new Response("Service temporarily unavailable", { status: 503 });
 		} finally {
@@ -1261,7 +1246,6 @@ export async function renderDigestPage(
 
 export async function renderFrameworkPage(
 	env: Env,
-	requestUrl: string,
 	waitUntil: (promise: Promise<unknown>) => void,
 	rawSlug: string,
 ): Promise<Response> {
@@ -1270,12 +1254,11 @@ export async function renderFrameworkPage(
 
 	const cacheUrl = `${SITE_ORIGIN}/updates/framework/${slug}`;
 	return withEdgeCache(cacheUrl, FRAMEWORK_PAGE_TTL, waitUntil, async () => {
-		const sql = createPgClient(env);
+		const sql = openReportDatabase(env, "seo");
 		try {
 			const curated = CURATED_BY_SLUG.get(slug);
-			const events = await sql<DocChangeEventItem[]>`
-				SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-				       sweep_source, summary, change_flags, diff_snippet, source_modified_at, detected_at
+			const events = await sql<ListedEvent[]>`
+				SELECT url, framework, title, change_kind, summary, detected_at
 				FROM doc_change_events
 				WHERE regexp_replace(lower(framework), '[^a-z0-9]+', '-', 'g') = ${slug}
 				  AND detected_at >= now() - interval '90 days'
@@ -1303,7 +1286,7 @@ export async function renderFrameworkPage(
 			).length;
 
 			const title = `${displayName} Documentation Changes & API Changelog — Apple Docs Pulse | Apple RAG`;
-			const description = `Live ${displayName} Apple Developer documentation updates, API diffs, deprecations, and beta changes monitored every 5 minutes. Query ${displayName} docs directly from Cursor, Claude Code, or Codex.`;
+			const description = `Live ${displayName} Apple Developer documentation updates, API diffs, deprecations, and beta label changes. The collector checks a batch of pages every five minutes. Query ${displayName} docs directly from Cursor, Claude Code, or Codex.`;
 			const canonicalPath = `/updates/framework/${slug}`;
 			const refTag = `seo_framework_${slug}`;
 
@@ -1325,7 +1308,7 @@ export async function renderFrameworkPage(
 									.join("")}
 				     </tbody>
 				   </table>`
-				: `<div class="card"><p style="margin:0">No documentation diffs were recorded for <strong>${escapeHtml(displayName)}</strong> in the last 90 days. Apple Docs Pulse continues checking official framework roots and release notes every 5 minutes via ETag.</p></div>`;
+				: `<div class="card"><p style="margin:0">No documentation diffs were recorded for <strong>${escapeHtml(displayName)}</strong> in the last 90 days. Apple Docs Pulse checks a batch of framework pages and release notes every five minutes.</p></div>`;
 
 			const otherFrameworks = CURATED_FRAMEWORKS.filter((fw) => fw.slug !== slug)
 				.slice(0, 14)
@@ -1335,7 +1318,7 @@ export async function renderFrameworkPage(
 			const bodyHtml = `
   <div class="badges">
     <span class="badge brand">Apple Docs Pulse · Framework Radar</span>
-    <span class="badge ok">Monitored Every 5 min</span>
+    <span class="badge ok">New batch every 5 min</span>
   </div>
   <h1>${escapeHtml(displayName)} Official Documentation Changelog</h1>
   <p class="lead">${escapeHtml(blurb)}</p>
@@ -1386,7 +1369,7 @@ apple-rag search "${escapeHtml(displayName)} latest API availability and migrati
 			);
 		} catch (error) {
 			console.error(
-				`SSR framework page error (${requestUrl}): ${error instanceof Error ? error.message : String(error)}`,
+				`SSR framework page error: ${error instanceof Error ? error.message : String(error)}`,
 			);
 			return new Response("Service temporarily unavailable", { status: 503 });
 		} finally {
@@ -1397,7 +1380,6 @@ apple-rag search "${escapeHtml(displayName)} latest API availability and migrati
 
 export async function renderDynamicSitemap(
 	env: Env,
-	requestUrl: string,
 	waitUntil: (promise: Promise<unknown>) => void,
 ): Promise<Response> {
 	const cacheUrl = `${SITE_ORIGIN}/sitemap.xml`;
@@ -1424,7 +1406,7 @@ export async function renderDynamicSitemap(
 		}
 
 		if (env.RAG_DB_HOST) {
-			const sql = createPgClient(env);
+			const sql = openReportDatabase(env, "seo");
 			try {
 				const [digests, activeFrameworks] = await Promise.all([
 					sql<{ period_type: string; period_key: string; generated_at: string }[]>`
@@ -1460,7 +1442,7 @@ export async function renderDynamicSitemap(
 				}
 			} catch (error) {
 				console.warn(
-					`Dynamic sitemap PG fallback (${requestUrl}): ${error instanceof Error ? error.message : String(error)}`,
+					`Dynamic sitemap PG fallback: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			} finally {
 				await sql.end().catch(() => {});

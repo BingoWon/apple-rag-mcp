@@ -1,12 +1,12 @@
 import type postgres from "postgres";
-import type { DocSweepSource } from "../../shared/doc-updates.js";
+
 import { readCorpusStats } from "../shared/corpus-stats.js";
 import {
 	isPreExecutionConnectError,
 	isTransientPostgresConnectionError,
 	retryTransientPostgres,
 } from "../shared/postgres-retry.js";
-import type { DetectedDocChange } from "./change-detector.js";
+import { type CollectionBatch, saveObservations } from "./collection-batch";
 import type { DatabaseRecord } from "./types/index.js";
 import { logger } from "./utils/logger.js";
 
@@ -87,32 +87,8 @@ class PostgreSQLManager {
 		);
 	}
 
-	// biome-ignore lint/suspicious/noExplicitAny: postgres.js TransactionSql generic type mismatch
-	private async withTransaction<T>(stage: string, operation: (sql: any) => Promise<T>): Promise<T> {
-		// Only replacements and deletions use this helper; counter-based claims are never replayed.
-		return this.withRetry(stage, async (sql) => {
-			return (await sql.begin(async (transaction) => operation(transaction))) as T;
-		});
-	}
-
 	async batchInsertUrls(urls: string[]): Promise<number> {
 		if (urls.length === 0) return 0;
-
-		const minCollectCount = await this.withRetry("URL sync scheduling query", async (sql) => {
-			// Query minimum collect_count from Apple Developer URLs (excluding 0)
-			// This ensures new URLs integrate into normal scheduling without causing starvation
-			const minResult = await sql`
-          SELECT COALESCE(
-            (SELECT MIN(collect_count)
-             FROM pages
-             WHERE url LIKE 'https://developer.apple.com/%'
-             AND collect_count > 0),
-            0
-          ) as min
-        `;
-			return parseInt(minResult[0]?.min || "0", 10);
-		});
-		const newUrlCollectCount = Math.max(0, minCollectCount - 1);
 
 		let insertedCount = 0;
 		const batchCount = Math.ceil(urls.length / PostgreSQLManager.URL_INSERT_BATCH_SIZE);
@@ -127,7 +103,7 @@ class PostgreSQLManager {
 					// Existing rows can be read without waiting on another collector's row locks.
 					const result = await sql`
             INSERT INTO pages (url, collect_count)
-            SELECT incoming.url, ${newUrlCollectCount}
+            SELECT incoming.url, 0
             FROM unnest(${urlBatch}::text[]) WITH ORDINALITY AS incoming(url, position)
             WHERE NOT EXISTS (
               SELECT 1 FROM pages existing WHERE existing.url = incoming.url
@@ -159,37 +135,36 @@ class PostgreSQLManager {
 		return this.withRetry(
 			"batch claim",
 			(sql) => {
-				if (ids) {
+				if (ids)
 					return sql<DatabaseRecord[]>`
-            WITH targets AS (SELECT id FROM pages WHERE id=ANY(${ids}::uuid[]) AND url LIKE 'https://developer.apple.com/%' ORDER BY id FOR UPDATE)
-            UPDATE pages SET collect_count=collect_count+1 WHERE id IN (SELECT id FROM targets)
-            RETURNING id,url,title,content,http_etag,collect_count,created_at,updated_at`;
-				}
-				// Atomic operation: SELECT records with minimum collect_count and UPDATE them
-				// This ensures different workers get different records by always taking the minimum collect_count
+				WITH targets AS (SELECT id FROM pages WHERE id=ANY(${ids}::uuid[]) AND url LIKE 'https://developer.apple.com/%' ORDER BY id FOR UPDATE)
+				UPDATE pages SET collect_count=collect_count+1,last_attempt_at=now(),next_check_at=now()+interval '20 minutes'
+				WHERE id IN (SELECT id FROM targets)
+				RETURNING id,url,title,content,http_etag,collect_count,check_failures,subtitle_progress,created_at,updated_at`;
+				// Reserve up to a quarter of each sweep for rechecks. Either queue
+				// can use remaining slots. Expired claims rejoin the due queue.
 				return sql<DatabaseRecord[]>`
-      WITH min_count_records AS (
-        SELECT id FROM pages
-        WHERE url LIKE 'https://developer.apple.com/%'
-          AND collect_count = (
-            SELECT MIN(collect_count)
-            FROM pages
-            WHERE url LIKE 'https://developer.apple.com/%'
-          )
-        ORDER BY
-          CASE WHEN content IS NULL OR content = '' THEN 0 ELSE 1 END ASC,
-          CASE WHEN title IS NULL OR title = '' THEN 0 ELSE 1 END ASC,
-          url ASC
-        LIMIT ${batchSize}
-        FOR UPDATE SKIP LOCKED
-      )
-      UPDATE pages
-      SET collect_count = collect_count + 1
-      WHERE id IN (SELECT id FROM min_count_records)
-      RETURNING id, url, title, content, http_etag, collect_count, created_at, updated_at
-    `;
+				WITH due AS MATERIALIZED (
+					SELECT id, next_check_at FROM pages
+					WHERE url LIKE 'https://developer.apple.com/%' AND radar_checked_at IS NULL
+					  AND next_check_at <= now()
+					ORDER BY next_check_at,id LIMIT ${batchSize} FOR UPDATE SKIP LOCKED
+				), regular AS MATERIALIZED (
+					SELECT id FROM pages
+					WHERE url LIKE 'https://developer.apple.com/%' AND radar_checked_at IS NULL AND next_check_at IS NULL
+					ORDER BY last_checked_at ASC NULLS FIRST,collect_count,
+						CASE WHEN content IS NULL OR content='' THEN 0 ELSE 1 END,
+						CASE WHEN title IS NULL OR title='' THEN 0 ELSE 1 END,url,id
+					LIMIT ${batchSize}::int - least(${Math.ceil(batchSize / 4)}::int,(SELECT count(*) FROM due))
+					FOR UPDATE SKIP LOCKED
+				), targets AS (
+					SELECT id FROM regular UNION ALL
+					(SELECT id FROM due ORDER BY next_check_at,id LIMIT ${batchSize}::int - (SELECT count(*) FROM regular))
+				)
+				UPDATE pages SET collect_count=collect_count+1,last_attempt_at=now(),next_check_at=now()+interval '20 minutes'
+				WHERE id IN (SELECT id FROM targets)
+				RETURNING id,url,title,content,http_etag,collect_count,check_failures,subtitle_progress,created_at,updated_at`;
 			},
-			// Safe against double-claiming: only retry when TCP connect failed before PG saw the query.
 			isPreExecutionConnectError,
 		);
 	}
@@ -207,15 +182,16 @@ class PostgreSQLManager {
             OR url LIKE 'https://developer.apple.com/documentation/updates%'
           )
             AND (radar_checked_at IS NULL OR radar_checked_at < now() - interval '45 minutes')
+ AND (next_check_at IS NULL OR next_check_at<=now())
           ORDER BY radar_checked_at ASC NULLS FIRST, url ASC
           LIMIT ${batchSize}
           FOR UPDATE SKIP LOCKED
         )
         UPDATE pages
         SET collect_count = collect_count + 1,
-            radar_checked_at = now()
+            radar_checked_at = now(),last_attempt_at=now(),next_check_at=now()+interval '20 minutes'
         WHERE id IN (SELECT id FROM radar_targets)
-        RETURNING id, url, title, content, http_etag, collect_count, created_at, updated_at
+        RETURNING id, url, title, content, http_etag, collect_count,check_failures,subtitle_progress, created_at, updated_at
       `,
 			// Safe against double-claiming: only retry when TCP connect failed before PG saw the query.
 			isPreExecutionConnectError,
@@ -234,90 +210,28 @@ class PostgreSQLManager {
 		return new Map(rows.map((r) => [r.id, r.raw_json]));
 	}
 
-	async updateHttpMetadata(
-		records: Array<{
-			id: string;
-			collect_count: number;
-			etag: string | null;
-			sourceModifiedAt: Date | null;
-		}>,
-	): Promise<void> {
-		const valid = records.filter((r) => r.etag || r.sourceModifiedAt);
-		if (!valid.length) return;
-		await this.withTransaction("update HTTP cache metadata", async (sql: postgres.Sql) => {
-			for (const r of valid) {
-				await sql`
-          UPDATE pages
-          SET http_etag = COALESCE(${r.etag}, http_etag),
-              source_modified_at = COALESCE(${r.sourceModifiedAt}, source_modified_at)
-          WHERE id = ${r.id} AND collect_count = ${r.collect_count}
-        `;
-			}
-		});
-	}
-
-	async recordChangeEvents(events: readonly DetectedDocChange[]): Promise<number> {
-		if (!events.length) return 0;
-		return this.withTransaction("record doc change events", async (sql: postgres.Sql) => {
-			let inserted = 0;
-			for (const event of events) {
-				await sql`
-          INSERT INTO doc_change_events (
-            url, framework, title, symbol_kind, change_kind, significance,
-            sweep_source, summary, change_flags, diff_snippet, source_modified_at
-          ) VALUES (
-            ${event.url},
-            ${event.framework},
-            ${event.title},
-            ${event.symbol_kind},
-            ${event.change_kind},
-            ${event.significance},
-            ${event.sweep_source},
-            ${event.summary},
-            ${JSON.stringify(event.change_flags)}::text::jsonb,
-            ${event.diff_snippet},
-            ${event.source_modified_at}
-          )
-        `;
-				inserted++;
-			}
-			return inserted;
-		});
-	}
-
-	async recordCollectorRun(run: {
-		startedAt: Date;
-		durationMs: number;
-		sweepSource: Exclude<DocSweepSource, "backfill">;
-		claimed: number;
-		notModified: number;
-		updated: number;
-		unchanged: number;
-		added: number;
-		deleted: number;
-		failed: number;
-		eventsRecorded: number;
-	}): Promise<void> {
-		await this.withRetry("record collector run log", async (sql) => {
-			await sql`
-        INSERT INTO collector_run_logs (
-          started_at, duration_ms, sweep_source, claimed, not_modified,
-          updated, unchanged, added, deleted, failed, events_recorded
-        ) VALUES (
-          ${run.startedAt},
-          ${Math.max(0, Math.round(run.durationMs))},
-          ${run.sweepSource},
-          ${run.claimed},
-          ${run.notModified},
-          ${run.updated},
-          ${run.unchanged},
-          ${run.added},
-          ${run.deleted},
-          ${run.failed},
-          ${run.eventsRecorded}
-        )
-      `;
-		});
+	// The batch receipt is committed alongside all pages, chunks and changes.
+	// Retrying a transaction after a lost COMMIT reply returns its initial result.
+	async commitBatch(batch: CollectionBatch) {
+		const id = crypto.randomUUID();
+		let receipt: Awaited<ReturnType<typeof saveObservations>> | undefined;
+		return this.withRetry("collection commit", (sql) =>
+			sql.begin(async (tx) => {
+				const records =
+					await tx`INSERT INTO collector_run_logs(batch_id,started_at,duration_ms,sweep_source)
+			 VALUES(${id},${batch.startedAt},0,${batch.source}) ON CONFLICT(batch_id) DO NOTHING RETURNING id`;
+				if (!records.length) {
+					if (!receipt) throw Error("Missing batch receipt");
+					return receipt;
+				}
+				receipt = await saveObservations(tx, batch);
+				const s = receipt.summary;
+				await tx`UPDATE collector_run_logs SET completed_at=clock_timestamp(),duration_ms=${Math.max(0, Date.now() - batch.startedAt.getTime())},
+			 claimed=${s.claimed},not_modified=${s.notModified},updated=${s.updated},unchanged=${s.unchanged},added=${batch.discovered},
+			 deleted=${s.deleted},failed=${s.failed},events_recorded=${s.eventsRecorded} WHERE batch_id=${id}`;
+				return receipt;
+			}),
+		);
 	}
 
 	getStats() {
@@ -340,71 +254,6 @@ class PostgreSQLManager {
             SELECT url,content,title,chunk_index,total_chunks,embedding IS NOT NULL AS indexed
             FROM chunks WHERE url=ANY(${urls}) ORDER BY url,chunk_index`,
 		);
-	}
-
-	async updateRawDocuments(
-		records: { id: string; collect_count: number; json: string }[],
-	): Promise<void> {
-		await this.withTransaction("refresh documentation metadata", async (sql) => {
-			for (const r of records)
-				await sql`UPDATE pages SET raw_json=${r.json}::text::jsonb,updated_at=now()
-                 WHERE id=${r.id} AND collect_count=${r.collect_count} AND raw_json IS DISTINCT FROM ${r.json}::text::jsonb AND raw_json IS DISTINCT FROM to_jsonb(${r.json}::text)`;
-		});
-	}
-
-	async batchUpdateFullRecords(
-		records: Array<
-			DatabaseRecord & {
-				raw_json: string | null;
-				http_etag?: string | null;
-				source_modified_at?: Date | null;
-			}
-		>,
-		chunks: Array<{
-			url: string;
-			title: string | null;
-			content: string;
-			embedding: number[];
-			chunk_index: number;
-			total_chunks: number;
-		}>,
-	): Promise<string[]> {
-		if (!records.length) return [];
-		return this.withTransaction("page updates", async (sql: postgres.Sql) => {
-			const locked = await this.lockCurrent(sql, records);
-			if (!locked.length) return [];
-			const urls = new Set(locked.map((row) => row.url));
-			await sql`DELETE FROM chunks WHERE url=ANY(${[...urls]})`;
-			for (const chunk of chunks) {
-				if (urls.has(chunk.url))
-					await sql`INSERT INTO chunks(url,title,content,embedding,chunk_index,total_chunks) VALUES(${chunk.url},${chunk.title},${chunk.content},${`[${chunk.embedding.join(",")}]`},${chunk.chunk_index},${chunk.total_chunks})`;
-			}
-			for (const record of records) {
-				if (urls.has(record.url))
-					await sql`UPDATE pages SET raw_json=${record.raw_json}::text::jsonb,title=${record.title},content=${record.content},http_etag=COALESCE(${record.http_etag ?? null}, http_etag),source_modified_at=COALESCE(${record.source_modified_at ?? null}, source_modified_at),updated_at=${record.updated_at} WHERE id=${record.id}`;
-			}
-			return [...urls];
-		});
-	}
-
-	private lockCurrent(
-		sql: postgres.Sql,
-		records: readonly Pick<DatabaseRecord, "id" | "collect_count">[],
-	) {
-		return sql<{ id: string; url: string }[]>`SELECT p.id,p.url FROM pages p
-            JOIN unnest(${records.map((r) => r.id)}::uuid[],${records.map((r) => r.collect_count)}::int[]) AS claims(id,generation)
-            ON p.id=claims.id AND p.collect_count=claims.generation ORDER BY p.id FOR UPDATE OF p`;
-	}
-
-	async deleteRecords(
-		records: readonly Pick<DatabaseRecord, "id" | "collect_count">[],
-	): Promise<number> {
-		if (!records.length) return 0;
-		return this.withTransaction("permanent URL deletion", async (sql: postgres.Sql) => {
-			const current = await this.lockCurrent(sql, records);
-			await sql`DELETE FROM chunks WHERE url=ANY(${current.map((row) => row.url)})`;
-			return (await sql`DELETE FROM pages WHERE id=ANY(${current.map((row) => row.id)})`).count;
-		});
 	}
 
 	async close(): Promise<void> {

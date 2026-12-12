@@ -96,11 +96,12 @@ export function AdminBilling({
 					<div>
 						<h3 className="text-sm text-muted">{t("admin.stats_paid_users")}</h3>
 						<p className="mt-2 text-3xl font-semibold tabular-nums text-foreground">
-							{formatCount(stats?.subscriptions.total)}
+							{formatCount(stats?.subscriptions.paid)}
 						</p>
 						<p className="mt-2 text-xs text-muted">
-							{t("admin.stats_current")} · Pro {formatCount(stats?.subscriptions.pro)} · Enterprise{" "}
-							{formatCount(stats?.subscriptions.enterprise)}
+							Pro {formatCount(stats?.subscriptions.pro)} · Enterprise{" "}
+							{formatCount(stats?.subscriptions.enterprise)} · {t("admin.stats_complimentary")}{" "}
+							{formatCount(stats?.subscriptions.complimentary)}
 						</p>
 					</div>
 					<dl className="grid grid-cols-2 gap-4 border-t border-border pt-5">

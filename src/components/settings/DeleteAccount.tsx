@@ -58,7 +58,11 @@ export function DeleteAccount() {
 				clearSession();
 				navigate("/", { replace: true });
 			} else {
-				throw new Error(response.error?.message || t("settings.delete_error"));
+				throw new Error(
+					response.error?.code === "BILLING_PENDING"
+						? t("settings.delete_billing_pending")
+						: t("settings.delete_error"),
+				);
 			}
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : t("settings.delete_error");

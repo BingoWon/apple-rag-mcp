@@ -6,7 +6,7 @@ import {
 	IconSearch,
 	IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router-dom";
 import { Footer } from "@/components/layout/Footer";
@@ -16,7 +16,7 @@ import { ChangeEventCard } from "@/components/updates/ChangeEventCard";
 import { DigestPanel } from "@/components/updates/DigestPanel";
 import { UpdatesSelect } from "@/components/updates/UpdatesSelect";
 import { usePageScroll } from "@/hooks/usePageScroll";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { CorpusStats } from "@/types";
 import { parseUTCDate } from "../../shared/datetime";
 import {
@@ -101,10 +101,10 @@ export default function UpdatesPage() {
 
 	const [events, setEvents] = useState<DocChangeEventItem[]>([]);
 	const [totalEvents, setTotalEvents] = useState(0);
-	const [hasMore, setHasMore] = useState(false);
+	const [nextCursor, setNextCursor] = useState<string | null>(null);
 	const [feedLoading, setFeedLoading] = useState(true);
 	const [feedError, setFeedError] = useState(false);
-	const [feedAttempt, setFeedAttempt] = useState(0);
+
 	const [loadingMore, setLoadingMore] = useState(false);
 
 	// Load summary, corpus stats, and both daily & weekly digest histories in parallel
@@ -209,77 +209,57 @@ export default function UpdatesPage() {
 		setSearchParams(next, { replace: true });
 	}, [searchParams, setSearchParams]);
 
-	// Load event feed
-	useEffect(() => {
-		void feedAttempt;
-		const controller = new AbortController();
-		setFeedLoading(true);
-		setFeedError(false);
-		api
-			.getUpdatesFeed(
-				{
-					framework: framework || undefined,
-					kind: kind || undefined,
-					significance,
-					days,
-					q: query || undefined,
-					limit: 25,
-					offset: 0,
-				},
-				controller.signal,
-			)
-			.then((res) => {
-				if (controller.signal.aborted) return;
-				if (res.success && res.data) {
-					setEvents(res.data.events);
-					setTotalEvents(res.data.total);
-					setHasMore(res.data.has_more);
-				} else {
-					setFeedError(true);
-				}
-			})
-			.catch(() => {
-				if (!controller.signal.aborted) {
-					setFeedError(true);
-					setEvents([]);
-					setTotalEvents(0);
-					setHasMore(false);
-				}
-			})
-			.finally(() => {
-				if (!controller.signal.aborted) setFeedLoading(false);
-			});
-		return () => controller.abort();
-	}, [framework, kind, significance, days, query, feedAttempt]);
-
-	const handleLoadMore = async () => {
-		if (loadingMore || !hasMore) return;
-		setLoadingMore(true);
-		try {
-			const res = await api.getUpdatesFeed({
-				framework: framework || undefined,
-				kind: kind || undefined,
-				significance,
-				days,
-				q: query || undefined,
-				limit: 25,
-				offset: events.length,
-			});
-			if (res.success && res.data) {
-				const incoming = res.data.events;
-				setEvents((prev) => {
-					const seen = new Set(prev.map((item) => item.id));
-					return [...prev, ...incoming.filter((item) => !seen.has(item.id))];
-				});
-				setTotalEvents(res.data.total);
-				setHasMore(res.data.has_more);
+	const currentFeed = useRef<AbortController | null>(null);
+	const loadFeed = useCallback(
+		async (cursor?: string) => {
+			currentFeed.current?.abort();
+			const controller = new AbortController();
+			currentFeed.current = controller;
+			const { signal } = controller;
+			setFeedLoading(!cursor);
+			setLoadingMore(!!cursor);
+			setFeedError(false);
+			if (!cursor) {
+				setNextCursor(null);
+				setEvents([]);
+				setTotalEvents(0);
 			}
-		} catch {
-			// Keep existing loaded events intact on transient pagination error
-		} finally {
-			setLoadingMore(false);
-		}
-	};
+			try {
+				const { data, success } = await api.getUpdatesFeed(
+					{
+						framework: framework || undefined,
+						kind: kind || undefined,
+						significance,
+						days,
+						q: query || undefined,
+						limit: 25,
+						cursor,
+					},
+					signal,
+				);
+				if (signal.aborted) return;
+				if (!success || !data) throw Error("Empty feed response");
+				setEvents((old) => (cursor ? [...old, ...data.events] : data.events));
+				setNextCursor(data.next_cursor);
+				setTotalEvents(data.total);
+			} catch (error) {
+				if (signal.aborted) return;
+				if (cursor && error instanceof ApiError && error.status === 400) setNextCursor(null);
+				setFeedError(true);
+			} finally {
+				if (!signal.aborted) {
+					setFeedLoading(false);
+					setLoadingMore(false);
+				}
+			}
+		},
+		[framework, kind, significance, days, query],
+	);
+
+	useEffect(() => {
+		void loadFeed();
+		return () => currentFeed.current?.abort();
+	}, [loadFeed]);
 
 	const topFrameworks =
 		radarRange === "7d" ? (summary?.top_frameworks_7d ?? []) : (summary?.top_frameworks_30d ?? []);
@@ -603,8 +583,9 @@ export default function UpdatesPage() {
 									type="text"
 									value={searchInput}
 									onChange={(e) => setSearchInput(e.target.value)}
+									aria-label={t("updates.search_placeholder")}
 									placeholder={t("updates.search_placeholder")}
-									className="h-8 w-52 rounded-lg border border-border bg-card pl-8 pr-7 text-xs text-foreground placeholder:text-subtle transition-colors duration-150 focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-brand/50 sm:w-64"
+									className="h-8 w-52 scroll-mt-32 rounded-lg border border-border bg-card pl-8 pr-7 text-xs text-foreground placeholder:text-subtle transition-colors duration-150 focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-brand/50 sm:w-64"
 								/>
 								{searchInput && (
 									<button
@@ -710,7 +691,7 @@ export default function UpdatesPage() {
 								className="flex flex-col items-center justify-center gap-3 py-14 text-center"
 							>
 								<p className="text-sm text-destructive">{t("updates.load_error")}</p>
-								<Button variant="outline" size="sm" onClick={() => setFeedAttempt((v) => v + 1)}>
+								<Button variant="outline" size="sm" onClick={() => void loadFeed()}>
 									{t("common.retry")}
 								</Button>
 							</div>
@@ -729,7 +710,7 @@ export default function UpdatesPage() {
 										/>
 									))}
 								</div>
-								{hasMore && (
+								{(nextCursor || feedError) && (
 									<div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface/35 px-5 py-3.5 sm:px-6">
 										<span className="font-mono text-xs tabular-nums text-subtle">
 											{t("updates.showing_of", {
@@ -741,10 +722,16 @@ export default function UpdatesPage() {
 											variant="outline"
 											size="sm"
 											loading={loadingMore}
-											onClick={handleLoadMore}
+											onClick={() => void loadFeed(nextCursor ?? undefined)}
 											className="h-8"
 										>
-											{t("updates.load_more")}
+											{t(
+												feedError
+													? nextCursor
+														? "common.retry"
+														: "common.refresh"
+													: "updates.load_more",
+											)}
 										</Button>
 									</div>
 								)}

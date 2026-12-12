@@ -3,10 +3,8 @@ dist/
 packages/cli/LICENSE
 packages/cli/skills/
 .wrangler/
-.dev.vars
-.dev.vars.example
-.env
-.env.*
+.dev.vars*
+.env*
 *.log
 .DS_Store
 references/
@@ -26,13 +24,8 @@ references/
 /docs/
 gtm/
 llms-install.md
-*.test.ts
-*.test.mts
-*.test.tsx
-*.test.js
-*.test.mjs
-*.spec.ts
-*.spec.tsx
+*.test.*
+*.spec.*
 packages/cli/test/
 
 # Local agent instructions: never include in repository snapshots

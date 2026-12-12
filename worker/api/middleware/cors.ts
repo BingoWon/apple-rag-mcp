@@ -11,7 +11,7 @@ export function createCorsMiddleware(requestOrigin: string) {
 				return origin;
 			return null;
 		},
-		allowHeaders: ["Content-Type", "Authorization", "X-Admin-Password"],
+		allowHeaders: ["Content-Type", "Authorization"],
 		allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
 		exposeHeaders: ["X-Request-ID", "X-Response-Time", "X-App-Version"],
 		maxAge: 86400,

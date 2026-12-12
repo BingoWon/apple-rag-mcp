@@ -1,4 +1,5 @@
 import {
+	DIFF_PREVIEW_LIMIT,
 	type DocChangeFlags,
 	type DocChangeKind,
 	type DocChangeSignificance,
@@ -30,7 +31,7 @@ interface ParsedDocMetadata {
 	hasDeprecation: boolean;
 	isBeta: boolean;
 	declarations: string;
-	topicCount: number;
+	topics: Set<string>;
 }
 
 function cleanSingleLineTitle(
@@ -54,7 +55,14 @@ function cleanSingleLineTitle(
 }
 
 const MAX_DIFF_LINES = 40;
-const MAX_DIFF_CHARS = 3_000;
+const TRUNCATED = "\n... (diff truncated)";
+function preview(text: string, truncated = false) {
+	if (!truncated && text.length <= DIFF_PREVIEW_LIMIT) return text;
+	// Truncating between UTF-16 surrogate pairs can make JSON invalid in PostgreSQL.
+	return (
+		text.slice(0, DIFF_PREVIEW_LIMIT - TRUNCATED.length).replace(/[\ud800-\udbff]$/, "") + TRUNCATED
+	);
+}
 const MAX_LCS_LINES = 450;
 
 function parseRawJson(raw: unknown): Record<string, unknown> | null {
@@ -100,7 +108,7 @@ function extractDocMetadata(raw: unknown): ParsedDocMetadata {
 		hasDeprecation: false,
 		isBeta: false,
 		declarations: "",
-		topicCount: 0,
+		topics: new Set(),
 	};
 	const doc = parseRawJson(raw);
 	if (!doc) return empty;
@@ -163,12 +171,12 @@ function extractDocMetadata(raw: unknown): ParsedDocMetadata {
 		}
 	}
 
-	let topicCount = 0;
+	const topics = new Set<string>();
 	if (Array.isArray(doc.topicSections)) {
 		for (const section of doc.topicSections) {
 			if (!section || typeof section !== "object") continue;
 			const ids = (section as Record<string, unknown>).identifiers;
-			if (Array.isArray(ids)) topicCount += ids.length;
+			if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") topics.add(id);
 		}
 	}
 
@@ -180,7 +188,7 @@ function extractDocMetadata(raw: unknown): ParsedDocMetadata {
 		hasDeprecation,
 		isBeta: anyBeta,
 		declarations: declParts.join("").replace(/\s+/g, " ").trim(),
-		topicCount,
+		topics,
 	};
 }
 
@@ -298,7 +306,7 @@ export function buildCompactUnifiedDiff(oldContent: string, newContent: string):
 	}
 
 	const output: string[] = [];
-	if (prefix > 0) {
+	if (prefix > 0 && a[prefix - 1]!.length < DIFF_PREVIEW_LIMIT / 4) {
 		output.push(`  ${a[prefix - 1]}`);
 	}
 
@@ -306,7 +314,9 @@ export function buildCompactUnifiedDiff(oldContent: string, newContent: string):
 	let charCount = output.reduce((sum, line) => sum + line.length + 1, 0);
 
 	const pushLine = (line: string) => {
-		if (output.length >= MAX_DIFF_LINES || charCount + line.length + 1 > MAX_DIFF_CHARS) {
+		if (output.length >= MAX_DIFF_LINES || charCount + line.length + 1 > DIFF_PREVIEW_LIMIT) {
+			if (output.length < MAX_DIFF_LINES)
+				output.push(line.slice(0, DIFF_PREVIEW_LIMIT - charCount));
 			truncated = true;
 			return false;
 		}
@@ -332,14 +342,11 @@ export function buildCompactUnifiedDiff(oldContent: string, newContent: string):
 	if (!truncated && suffix > 0) {
 		pushLine(`  ${a[a.length - suffix]}`);
 	}
-	if (truncated) {
-		output.push("... (diff truncated)");
-	}
 
 	return {
 		linesAdded,
 		linesRemoved,
-		snippet: output.join("\n"),
+		snippet: preview(output.join("\n"), truncated),
 	};
 }
 
@@ -365,11 +372,15 @@ export function detectDocumentChange(input: {
 	);
 	const isRoot = isFrameworkRootUrl(input.url);
 	const isReleaseNote = isReleaseNotesUrl(input.url);
-	const wasEmpty = input.oldContent.trim().length === 0;
+	const wasEmpty =
+		!input.oldContent.trim() &&
+		(Boolean(input.newContent.trim()) || (!input.oldTitle?.trim() && !input.oldRawJson));
 
 	if (wasEmpty) {
 		const previewLines = normalizeMarkdownLines(input.newContent).slice(0, 12);
-		const snippet = previewLines.length ? previewLines.map((line) => `+ ${line}`).join("\n") : null;
+		const snippet = previewLines.length
+			? preview(previewLines.map((line) => `+ ${line}`).join("\n"))
+			: null;
 		const changeKind: DocChangeKind = isVideo ? "video_added" : "added";
 		const highKinds = new Set([
 			"module",
@@ -390,7 +401,7 @@ export function detectDocumentChange(input: {
 				? "high"
 				: "medium";
 		const summary = isVideo
-			? `New WWDC video transcript indexed: ${title}`
+			? `Video transcript indexed: ${title}`
 			: newMeta.isBeta
 				? `New beta ${newMeta.symbolKind ?? "documentation"} added in ${framework}`
 				: `New ${newMeta.symbolKind ?? "documentation"} page indexed in ${framework}`;
@@ -444,7 +455,11 @@ export function detectDocumentChange(input: {
 		}
 	}
 
-	const topicDelta = hasOldMeta ? newMeta.topicCount - oldMeta.topicCount : 0;
+	const added = hasOldMeta ? [...newMeta.topics].filter((id) => !oldMeta.topics.has(id)).length : 0;
+	const removed = hasOldMeta
+		? [...oldMeta.topics].filter((id) => !newMeta.topics.has(id)).length
+		: 0;
+	const topicChanges = added + removed;
 	const hasStructuralChange =
 		deprecatedAdded ||
 		betaAdded ||
@@ -452,7 +467,7 @@ export function detectDocumentChange(input: {
 		declarationChanged ||
 		platformsAdded.length > 0 ||
 		platformsChanged.length > 0 ||
-		topicDelta !== 0 ||
+		topicChanges > 0 ||
 		titleChanged;
 
 	// Skip pure formatting/whitespace churn when neither normalized text nor structured metadata changed
@@ -472,7 +487,7 @@ export function detectDocumentChange(input: {
 		changeKind = "beta_changed";
 		significance = betaRemoved || isRoot ? "high" : "medium";
 		summaryParts.push(
-			betaRemoved ? `Graduated from beta in ${framework}` : `Marked beta in ${framework}`,
+			betaRemoved ? `Beta label removed in ${framework}` : `Marked beta in ${framework}`,
 		);
 	} else if (declarationChanged || platformsAdded.length > 0 || platformsChanged.length > 0) {
 		changeKind = "signature_changed";
@@ -484,17 +499,17 @@ export function detectDocumentChange(input: {
 	} else {
 		changeKind = "content_revised";
 		const churn = diff.linesAdded + diff.linesRemoved;
-		if (isRoot || isReleaseNote || churn >= 25 || Math.abs(topicDelta) >= 3) {
+		if (isRoot || isReleaseNote || churn >= 25 || topicChanges >= 3) {
 			significance = "high";
-		} else if (churn >= 6 || titleChanged || topicDelta !== 0) {
+		} else if (churn >= 6 || titleChanged || topicChanges > 0) {
 			significance = "medium";
 		} else {
 			significance = "low";
 		}
-		if (topicDelta > 0) summaryParts.push(`Added ${topicDelta} topic entries`);
-		else if (topicDelta < 0) summaryParts.push(`Removed ${Math.abs(topicDelta)} topic entries`);
-		else if (titleChanged) summaryParts.push(`Renamed from "${cleanOldTitle}"`);
-		else summaryParts.push(`Documentation revised in ${framework}`);
+		if (added) summaryParts.push(`Added ${added} topic entries`);
+		if (removed) summaryParts.push(`Removed ${removed} topic entries`);
+		if (titleChanged) summaryParts.push(`Renamed from "${cleanOldTitle}"`);
+		else if (!topicChanges) summaryParts.push(`Documentation revised in ${framework}`);
 	}
 
 	if (diff.linesAdded > 0 || diff.linesRemoved > 0) {
@@ -509,8 +524,8 @@ export function detectDocumentChange(input: {
 		declaration_changed: declarationChanged || undefined,
 		platforms_added: platformsAdded.length ? platformsAdded : undefined,
 		platforms_changed: platformsChanged.length ? platformsChanged : undefined,
-		topics_added: topicDelta > 0 ? topicDelta : undefined,
-		topics_removed: topicDelta < 0 ? Math.abs(topicDelta) : undefined,
+		topics_added: added || undefined,
+		topics_removed: removed || undefined,
 		lines_added: diff.linesAdded || undefined,
 		lines_removed: diff.linesRemoved || undefined,
 	};

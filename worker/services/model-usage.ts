@@ -1,21 +1,10 @@
+import type { EmbeddingAttempts } from "../../shared/embedding-attempt";
 export const MICROSOFT_DECISION_MODEL = "microsoft/microsoft-decision-1.1";
 
-export interface EmbeddingAttempt {
-	provider: "SiliconFlow" | "DeepInfra";
-	attempt: number;
-	timeout_ms: number;
-	elapsed_ms: number;
-	outcome:
-		| "success"
-		| "timeout"
-		| "cancelled"
-		| "http_error"
-		| "invalid_response"
-		| "network_error";
-	http_status?: number;
+export type EmbeddingAttempt = EmbeddingAttempts[number] & {
 	/** Compact, redacted upstream error reason (logged/alerted in memory, not persisted to D1). */
 	detail?: string;
-}
+};
 
 export interface ModelUsageEvent {
 	category: "jev" | "embedding" | "reranking";

@@ -1,6 +1,7 @@
 import type { ToolOutcome } from "../../shared/tool-outcomes.js";
 import { backgroundD1Write, type WaitUntilContext } from "../services/d1-utils.js";
 import type { OperationContext } from "./operation-context.js";
+import { visitorKey } from "./usage-retention";
 
 interface LogEntry extends OperationContext {
 	userId: string;
@@ -30,6 +31,7 @@ export class ToolCallLogger {
 	constructor(
 		private d1: D1Database,
 		private ctx: WaitUntilContext,
+		private secret: string,
 	) {}
 	logSearch(entry: SearchLogEntry): void {
 		this.write("search_logs", entry, {
@@ -60,7 +62,7 @@ export class ToolCallLogger {
 		entry: LogEntry,
 		fields: Record<string, string | number | null>,
 	): void {
-		const values = {
+		const fieldsToSave = {
 			user_id: entry.userId,
 			channel: entry.channel,
 			credential_id: entry.credentialId ?? null,
@@ -82,13 +84,17 @@ export class ToolCallLogger {
 		backgroundD1Write(
 			this.ctx,
 			async () => {
+				const values = {
+					...fieldsToSave,
+					visitor_key: await visitorKey(this.secret, entry.userId),
+				};
 				await this.d1
 					.prepare(
-						`INSERT INTO ${table} (${Object.keys(values).join(",")}) VALUES (${Object.keys(values)
+						`INSERT INTO ${table} (${Object.keys(values).join(",")}) SELECT ${Object.keys(values)
 							.map(() => "?")
-							.join(",")})`,
+							.join(",")} WHERE ? GLOB 'anon_*' OR EXISTS (SELECT 1 FROM users WHERE id=?)`,
 					)
-					.bind(...Object.values(values))
+					.bind(...Object.values(values), entry.userId, entry.userId)
 					.run();
 			},
 			table,

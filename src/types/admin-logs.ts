@@ -1,4 +1,5 @@
 import type { AdminUserIdentity } from "../../shared/admin-user";
+import type { EmbeddingAttempts } from "../../shared/embedding-attempt";
 import type { ToolOutcome } from "../../shared/tool-outcomes";
 export type AdminLogKind = "search" | "fetch" | "browse";
 export interface AdminLog {
@@ -17,6 +18,7 @@ export interface AdminLog {
 	page_id?: string | null;
 	requested_query?: string;
 	actual_query?: string;
+	embedding_attempts?: EmbeddingAttempts;
 	result_count?: number;
 	response_time_ms: number | null;
 	status_code: number | null;

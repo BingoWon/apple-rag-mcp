@@ -11,34 +11,14 @@ import {
 } from "../../../../shared/client-usage.js";
 import { TOOL_KINDS } from "../../../../shared/tool-activity.js";
 import { TOOL_CHANNELS, type ToolChannel } from "../../../../shared/tool-channels.js";
+import { attributedCalls } from "../../../services/client-attribution";
 import { logWindowPredicate, logWindowValues } from "../../utils/activity.js";
 import { createOpenAPIApp } from "../../utils/openapi.js";
 
 const app = createOpenAPIApp();
-const counts = `COUNT(*) calls,COUNT(DISTINCT account) accounts,COUNT(account) account_calls,
- COUNT(*) FILTER(WHERE tool='search') search,COUNT(*) FILTER(WHERE tool='browse') browse,
- COUNT(*) FILTER(WHERE tool='fetch') fetch,COUNT(*) FILTER(WHERE status_code BETWEEN 200 AND 299) ok,
- COUNT(*) FILTER(WHERE status_code=429) limited`;
-
-// Match the first product token, never client names buried in a URL or comment.
-const familySQL = `CASE
- WHEN ua='' THEN 'missing'
- WHEN agent='opencode' THEN 'opencode'
- WHEN agent='claude-code' THEN 'claude'
- WHEN agent='codex-mcp-client' OR (agent='openai-mcp' AND instr(ua,'(codex)')>0) THEN 'codex'
- WHEN agent IN ('dsh-mcp-client','deepseek-harness','deepseek harness') THEN 'deepseek-harness'
- WHEN agent='workbuddy' THEN 'workbuddy'
- WHEN agent IN ('trae','trae-cn') THEN 'trae'
- WHEN agent='pi-coding-agent' THEN 'pi'
- WHEN agent IN ('vscode','vscode-insiders') THEN 'vscode'
- WHEN agent='cline' THEN 'cline'
- WHEN agent='antigravity' THEN 'antigravity'
- WHEN agent='cursor' THEN 'cursor'
- WHEN agent='apple-rag-cli' THEN 'apple_cli'
- WHEN agent IN ('brickbluebot','kitscout-livecheck','mcpyp-incremental','faceabotprobe','teppi-probe','agentvalcon-collector',
- 'agent-collector','agent-index','evyai mcp check','rokmcp-collector','storkmcpdirectory','botco-mcp-check','mcp-ad-measurement') THEN 'probe'
- WHEN agent IN ('curl','python-urllib','python-httpx','python-httpx2','python-requests','python-aiohttp','go-http-client','undici','node','mozilla') THEN 'http'
- ELSE 'unrecognized' END`;
+const counts = `coalesce(sum(calls),0) calls,count(DISTINCT account) accounts,coalesce(sum(account_calls),0) account_calls,
+ coalesce(sum(calls) FILTER(WHERE tool='search'),0) search,coalesce(sum(calls) FILTER(WHERE tool='browse'),0) browse,
+ coalesce(sum(calls) FILTER(WHERE tool='fetch'),0) fetch,coalesce(sum(ok),0) ok,coalesce(sum(limited),0) limited`;
 
 function callSource(period: ClientPeriod, end: string, channel?: ToolChannel) {
 	const days = period === "all" ? null : ({ "24h": 1, "7d": 7, "30d": 30 } as const)[period];
@@ -49,15 +29,15 @@ function callSource(period: ClientPeriod, end: string, channel?: ToolChannel) {
 	const values = start ? logWindowValues(start, end) : [end];
 	if (channel) values.push(channel);
 	const union = TOOL_KINDS.map(
-		(tool) => `SELECT '${tool}' tool,channel,user_id,status_code,
+		(tool) => `SELECT '${tool}' tool,channel,created_at,user_id,visitor_key,outcome,status_code,
  lower(trim(coalesce(client_name,''))) ua,client_version,reported_client FROM ${tool}_logs
  WHERE ${predicate}${channel ? " AND channel=?" : ""}`,
 	).join(" UNION ALL ");
-	const sql = `WITH raw AS (${union}), tokens AS (
- SELECT *,substr(ua,1,instr(ua||'/','/')-1) agent FROM raw
- ), detected AS (SELECT *,${familySQL} ua_family FROM tokens),
- classified AS (SELECT *,coalesce(reported_client,ua_family) family FROM detected)`;
-	return { start, sql, params: TOOL_KINDS.flatMap(() => values) };
+	const sql = attributedCalls(union);
+	const params = TOOL_KINDS.flatMap(() => values);
+	const archived = start ? "" : " WHERE day < ?" + (channel ? " AND channel=?" : "");
+	if (archived) params.push(...values);
+	return { start, sql, params, archived };
 }
 
 app.openapi(
@@ -79,10 +59,17 @@ app.openapi(
 	}),
 	async (c) => {
 		const end = new Date(Date.now()).toISOString();
-		const { sql, params, start } = callSource(c.req.valid("query").period, end);
+		const { sql, params, start, archived } = callSource(c.req.valid("query").period, end);
 		// Identical accounts can use multiple products and channels. Count each level from the same snapshot.
+		const history = archived
+			? ` UNION ALL SELECT channel,family,tool,NULL,calls,account_calls,ok,limited FROM usage_daily ${archived}
+ UNION ALL SELECT channel,family,NULL,visitor_key,0,0,0,0 FROM usage_visitors ${archived} AND channel!=''`
+			: "";
+		if (archived) params.push(end);
 		const { results } = await c.env.DB.prepare(`${sql}, activity AS MATERIALIZED (
- SELECT channel,family,tool,status_code,u.id account FROM classified LEFT JOIN users u ON u.id=classified.user_id)
+ SELECT channel,family,tool,CASE WHEN u.id IS NOT NULL THEN coalesce(visitor_key,u.id) END account,
+ 1 calls,u.id IS NOT NULL account_calls,coalesce(status_code BETWEEN 200 AND 299,0) ok,coalesce(status_code=429,0) limited
+ FROM attributed LEFT JOIN users u ON u.id=attributed.user_id ${history})
  SELECT NULL channel,NULL family,${counts} FROM activity UNION ALL
  SELECT channel,NULL family,${counts} FROM activity GROUP BY channel UNION ALL
  SELECT channel,family,${counts} FROM activity GROUP BY channel,family
@@ -123,33 +110,16 @@ app.openapi(
 	}),
 	async (c) => {
 		const q = c.req.valid("query");
-		const { sql, params } = callSource(q.period, q.end, q.channel);
-		// Only known integration names and version-shaped tokens may leave the database.
-		const environment = `CASE
- WHEN family='unrecognized' AND length(agent) BETWEEN 2 AND 28 AND agent GLOB '[a-z]*' AND agent NOT GLOB '*[^a-z-]*'
- AND tail GLOB '[0-9]*' THEN agent
- WHEN family!=ua_family THEN NULL
- WHEN family IN ('probe','http') THEN CASE WHEN agent='mozilla' THEN 'browser' ELSE agent END
- WHEN family='claude' AND host IN ('claude-vscode','claude-desktop','cli','sdk-cli','t3-code') THEN host
- WHEN family='cursor' AND host IN ('darwin arm64','darwin x64','win32 x64','win32 arm64','linux x64','linux arm64') THEN host
- WHEN family='opencode' AND ua GLOB 'opencode/*/cli' THEN 'cli'
- ELSE NULL END`;
+		const { sql, params, archived } = callSource(q.period, q.end, q.channel);
 		const byVersion = q.dimension === "version";
-		const key = byVersion ? "CASE WHEN family IN ('probe','http') THEN agent END" : environment;
-		const version = byVersion
-			? `CASE WHEN length(candidate) BETWEEN 1 AND 32
- AND candidate GLOB '[0-9]*' AND candidate NOT GLOB '*[^0-9a-z.+-]*'
- AND family=ua_family AND family NOT IN ('unrecognized','missing') AND agent!='mozilla' THEN candidate END`
-			: "NULL";
-		const result = await c.env.DB.prepare(`${sql}, parts AS (
- SELECT *,CASE WHEN family='opencode' AND ua LIKE 'opencode/latest/%' THEN substr(ua,17)
- ELSE substr(ua,instr(ua,'/')+1) END tail,
- ltrim(substr(ua,instr(ua,'(')+1)) host_tail FROM classified WHERE family=?
- ), parsed AS (SELECT *,
- CASE WHEN family='apple_cli' AND nullif(trim(client_version),'') IS NOT NULL THEN lower(trim(client_version))
- ELSE substr(tail,1,instr(replace(replace(tail,'/',' '),'(',' ')||' ',' ')-1) END candidate,
- substr(host_tail,1,instr(replace(host_tail,')',',')||',',',')-1) host FROM parts),
- variants AS (SELECT ${key} label,${version} version,COUNT(*) calls FROM parsed GROUP BY 1,2),
+		const key = byVersion ? "version_label" : "environment";
+		const version = byVersion ? "version" : "NULL";
+		const history = archived
+			? `UNION ALL SELECT family,nullif(${key},''),nullif(${version},''),calls FROM usage_daily ${archived}`
+			: "";
+		const result = await c.env.DB.prepare(`${sql}, dimensions AS (
+ SELECT family,${key} label,${version} version,1 calls FROM attributed ${history}
+ ), variants AS (SELECT label,version,sum(calls) calls FROM dimensions WHERE family=? GROUP BY label,version),
  page AS (SELECT * FROM variants ORDER BY calls DESC,label,version LIMIT ? OFFSET ?)
  SELECT page.*, groups_count FROM (SELECT COUNT(*) groups_count FROM variants) LEFT JOIN page ON 1
  ORDER BY calls DESC,label,version`)

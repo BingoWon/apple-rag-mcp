@@ -24,6 +24,7 @@ import {
 import type { WaitUntilContext } from "./services/d1-utils.js";
 import { runScheduledDigests } from "./services/doc-digest.js";
 import { createServices } from "./services/index.js";
+import { maintainUsage } from "./services/usage-retention";
 import { setGlobalAlertUrl } from "./shared/logger.js";
 import type { Env } from "./shared/types.js";
 import { sitePage } from "./site-pages.js";
@@ -108,9 +109,7 @@ app.get("/robots.txt", (c) => {
 	});
 });
 
-app.get("/sitemap.xml", (c) =>
-	renderDynamicSitemap(c.env, c.req.url, (p) => c.executionCtx.waitUntil(p)),
-);
+app.get("/sitemap.xml", (c) => renderDynamicSitemap(c.env, (p) => c.executionCtx.waitUntil(p)));
 
 app.get(INDEXNOW_KEY_PATH, (c) =>
 	c.text(INDEXNOW_KEY, 200, {
@@ -133,7 +132,6 @@ app.get("/vs/:slug", (c) => {
 app.get("/updates/digest/:period/:key", (c) =>
 	renderDigestPage(
 		c.env,
-		c.req.url,
 		(p) => c.executionCtx.waitUntil(p),
 		c.req.param("period"),
 		c.req.param("key"),
@@ -141,7 +139,7 @@ app.get("/updates/digest/:period/:key", (c) =>
 );
 
 app.get("/updates/framework/:slug", (c) =>
-	renderFrameworkPage(c.env, c.req.url, (p) => c.executionCtx.waitUntil(p), c.req.param("slug")),
+	renderFrameworkPage(c.env, (p) => c.executionCtx.waitUntil(p), c.req.param("slug")),
 );
 
 app.route("/api", apiApp);
@@ -305,6 +303,7 @@ export default {
 				.cleanup()
 				.catch(() => console.error("CLI authorization cleanup failed.")),
 		);
+		ctx.waitUntil(maintainUsage(env, event.scheduledTime));
 		ctx.waitUntil(runScheduledDigests(env, event.scheduledTime));
 		await handleScheduled(env);
 	},

@@ -88,5 +88,11 @@ export interface AdminDashboardStats {
 		| "cumulative_users",
 		AdminMetricStats
 	>;
-	subscriptions: { total: number; pro: number; enterprise: number };
+	subscriptions: {
+		total: number;
+		paid: number;
+		complimentary: number;
+		pro: number;
+		enterprise: number;
+	};
 }

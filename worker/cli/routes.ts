@@ -152,7 +152,7 @@ export function createCLIRoutes(
 			const response = (async () => {
 				let identity: AuthContext = { isAuthenticated: false };
 				let input: unknown;
-				const logger = new ToolCallLogger(c.env.DB, c.executionCtx);
+				const logger = new ToolCallLogger(c.env.DB, c.executionCtx, c.env.JWT_SECRET);
 				try {
 					identity = await auth(c.env, c.req.raw).authenticate(c.req.raw);
 				} catch (error) {

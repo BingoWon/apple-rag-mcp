@@ -125,7 +125,7 @@ export class RerankerService {
 		};
 		signal?.throwIfAborted();
 		const started = Date.now();
-		const failures: Array<{ provider: DecisionProvider["name"]; error: Error; ids: string }> = [];
+		const failures: Array<{ provider: DecisionProvider; error: Error; ids: string }> = [];
 		let ids = "";
 		const captureIds = (response: Response) => {
 			ids = modelResponseIds(response);
@@ -133,7 +133,7 @@ export class RerankerService {
 		let payload: ReturnType<RerankerService["buildDecisionPayload"]> | undefined;
 		const country = this.visitorCountry?.toUpperCase();
 		const regionDirect = country !== undefined && MICROSOFT_DECISION_COUNTRIES.has(country);
-		const family = regionDirect ? "Microsoft Decision" : "Jev";
+
 		const queue: DecisionProvider[] = regionDirect ? [...MICROSOFT_ROUTE] : [...JEV_PROVIDERS];
 		let regionDenied = false;
 		for (let index = 0; index < queue.length; index++) {
@@ -161,8 +161,8 @@ export class RerankerService {
 			} catch (error) {
 				signal?.throwIfAborted();
 				const failure = this.safeError(error);
-				failures.push({ provider: provider.name, error: failure, ids });
-				logger.warn(`[RERANK] ${provider.name} ${family}: ${failure.message} ${ids}`);
+				failures.push({ provider, error: failure, ids });
+				logger.warn(`[RERANK] ${provider.name} ${provider.model}: ${failure.message} ${ids}`);
 				if (error instanceof JevRegionDenied) {
 					regionDenied = true;
 					// Skip ZenMux Jev (same upstream region denial) and recover via Microsoft Decision.
@@ -171,11 +171,18 @@ export class RerankerService {
 			}
 		}
 
+		const family = failures.some((f) => f.provider === MICROSOFT_PROVIDER)
+			? regionDirect
+				? "Microsoft Decision"
+				: "Jev and Microsoft Decision"
+			: "Jev";
 		const failureSummary = failures
-			.map(({ provider, error, ids }) => `${provider}: ${error.message} ${ids}`.trimEnd())
+			.map(({ provider, error, ids }) =>
+				`${provider.name} (${provider.model}): ${error.message} ${ids}`.trimEnd(),
+			)
 			.join("\n");
 		const failureKey = failures
-			.map(({ provider, error }) => `${provider}:${this.signature(error)}`)
+			.map(({ provider, error }) => `${provider.model}:${this.signature(error)}`)
 			.join(":");
 		ids = "";
 		try {

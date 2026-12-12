@@ -320,11 +320,11 @@ export class DatabaseService {
 	async enqueuePage(url: string): Promise<void> {
 		await this.withReconnect(
 			(sql) => sql`
-			INSERT INTO pages (url, collect_count)
-			VALUES (${url}, GREATEST(0, (SELECT COALESCE(MIN(collect_count), 1) - 1
-				FROM pages WHERE url LIKE 'https://developer.apple.com/%' AND url <> ${url})))
-			ON CONFLICT (url) DO UPDATE SET collect_count = LEAST(pages.collect_count, EXCLUDED.collect_count)
-			WHERE COALESCE(pages.content, '') = ''
+			INSERT INTO pages (url,collect_count,next_check_at) VALUES (${url},0,now())
+ ON CONFLICT (url) DO UPDATE SET next_check_at=now()
+ WHERE coalesce(pages.content,'')='' AND (pages.next_check_at IS NULL OR (
+  pages.check_error IS NOT NULL AND pages.last_attempt_at<now()-interval '20 minutes' AND pages.next_check_at>now()
+ ))
 		`,
 		);
 	}

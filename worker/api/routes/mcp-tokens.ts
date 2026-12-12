@@ -103,8 +103,6 @@ app.openapi(listMCPTokensRoute, async (c) => {
 	const user = c.get("user") as User;
 
 	try {
-		logger.info(`Fetching MCP tokens for user ${user.id}`);
-
 		// Query user's MCP tokens from database
 		const tokens = await c.env.DB.prepare(
 			`SELECT id, name, mcp_token, last_used_at, created_at
@@ -128,7 +126,7 @@ app.openapi(listMCPTokensRoute, async (c) => {
 		return c.json({ success: true, data: formattedTokens }, 200);
 	} catch (error) {
 		await logger.error(
-			`Failed to fetch MCP tokens for user ${user.id}: ${error instanceof Error ? error.message : "Unknown error"}`,
+			`Failed to fetch MCP tokens: ${error instanceof Error ? error.message : "Unknown error"}`,
 		);
 
 		return c.json(
@@ -220,8 +218,6 @@ app.openapi(createMCPTokenRoute, async (c) => {
 	try {
 		const user = c.get("user") as User;
 		const { name } = c.req.valid("json");
-
-		logger.info(`Creating MCP token "${name}" for user ${user.id}`);
 
 		// Check if user already has 10 tokens (limit enforcement)
 		const existingCount = await c.env.DB.prepare(
@@ -388,8 +384,6 @@ app.openapi(updateMCPTokenRoute, async (c) => {
 		const { id } = c.req.valid("param");
 		const { name } = c.req.valid("json");
 
-		logger.info(`Updating MCP token ${id} to "${name}" for user ${user.id}`);
-
 		const updatedToken = await c.env.DB.prepare(
 			"UPDATE mcp_tokens SET name=?,updated_at=? WHERE id=? AND user_id=? RETURNING id,name,last_used_at,created_at",
 		)
@@ -499,8 +493,6 @@ app.openapi(deleteMCPTokenRoute, async (c) => {
 	try {
 		const user = c.get("user") as User;
 		const { id } = c.req.valid("param");
-
-		logger.info(`Deleting MCP token ${id} for user ${user.id}`);
 
 		const deleted = await c.env.DB.prepare(
 			"DELETE FROM mcp_tokens WHERE id=? AND user_id=? RETURNING id",

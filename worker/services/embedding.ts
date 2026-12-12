@@ -13,7 +13,8 @@ const DIMENSIONS = 2560;
 const ROUND_TIMEOUTS_MS = [4_500, 5_500] as const;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PERMANENT_ERROR_COOLDOWN_MS = 5 * 60_000;
-const MAX_COOLDOWN_MS = 5 * 60_000;
+const TOTAL_TIMEOUT_MS = 16_000;
+const FINAL_ATTEMPT_RESERVE_MS = 3_000;
 
 export function embeddingUsage(
 	inputTokens: unknown,
@@ -22,11 +23,12 @@ export function embeddingUsage(
 	return pricedModelUsage("embedding", inputTokens, currency, EMBEDDING_PRICE_NANOS[currency]);
 }
 
+export const DEEPINFRA_EMBEDDINGS_URL = `${DEEPINFRA_CONFIG.BASE_URL}/v1/openai/embeddings`;
 const PROVIDERS = [
 	{
 		name: "DeepInfra",
 		key: "DEEPINFRA_API_KEY",
-		url: `${DEEPINFRA_CONFIG.BASE_URL}/v1/openai/embeddings`,
+		url: DEEPINFRA_EMBEDDINGS_URL,
 		currency: "USD",
 	},
 	{
@@ -42,21 +44,23 @@ interface EmbeddingResponse {
 	usage?: { prompt_tokens?: number };
 }
 
-// Per-isolate health cooldown: deprioritizes rate-limited or broken providers without permanently disabling them.
+// A request-specific rejection must not disable the provider for unrelated searches.
+function cooldownUntil(error: ModelRequestError, now: number) {
+	if (error.retryAt && Number.isFinite(error.retryAt) && error.retryAt > now) return error.retryAt;
+	if (error.status === 429) return now + RATE_LIMIT_COOLDOWN_MS;
+	if (error.status === 401 || error.status === 402 || error.status === 403)
+		return now + PERMANENT_ERROR_COOLDOWN_MS;
+	return 0;
+}
+
 const providerCooldownUntil = new Map<Provider["name"], number>();
 
 export function resetEmbeddingProviderHealth(): void {
 	providerCooldownUntil.clear();
 }
 
-function normalizedVector(response: EmbeddingResponse) {
-	const vector = response?.data?.[0]?.embedding;
-	if (
-		response?.data?.length !== 1 ||
-		!Array.isArray(vector) ||
-		vector.length !== DIMENSIONS ||
-		!vector.every(Number.isFinite)
-	) {
+export function normalizedVector(vector: unknown) {
+	if (!Array.isArray(vector) || vector.length !== DIMENSIONS || !vector.every(Number.isFinite)) {
 		throw new ModelRequestError("Invalid embedding vector", true);
 	}
 	const norm = Math.hypot(...vector);
@@ -102,23 +106,28 @@ export class EmbeddingService {
 		const configured = PROVIDERS.filter((provider) => Boolean(this.env[provider.key]));
 		if (!configured.length) throw new Error("No embedding provider is configured");
 
-		const now = Date.now();
-		const healthy = configured.filter((p) => (providerCooldownUntil.get(p.name) ?? 0) <= now);
-		const cooled = configured.filter((p) => (providerCooldownUntil.get(p.name) ?? 0) > now);
-		const ordered = [...healthy, ...cooled];
-		const primaryName = configured[0].name;
-
-		const budget = modelTimeout(16_000, signal);
-		const retryAt = new Map<Provider, number>();
+		const finishBy = Date.now() + TOTAL_TIMEOUT_MS;
+		const budget = modelTimeout(TOTAL_TIMEOUT_MS, signal);
+		const rejected = new Set<Provider>();
+		const eligible = (p: Provider) =>
+			!rejected.has(p) && Date.now() >= (providerCooldownUntil.get(p.name) ?? 0);
 		let attempts = 0;
 		let fallbackNotified = false;
-		let lastError = new Error("No embedding provider is configured");
+		let lastError = new Error("All embedding providers are cooling down");
 
-		for (const timeoutMs of ROUND_TIMEOUTS_MS) {
-			for (const provider of ordered) {
+		for (const [round, limit] of ROUND_TIMEOUTS_MS.entries()) {
+			for (const [index, provider] of configured.entries()) {
 				const apiKey = this.env[provider.key];
-				if (!apiKey || budget.aborted || Date.now() < (retryAt.get(provider) ?? 0)) continue;
-				if (provider.name !== primaryName && configured.length > 1 && !fallbackNotified) {
+				if (!apiKey || budget.aborted || !eligible(provider)) continue;
+				const remaining = finishBy - Date.now();
+				if (remaining <= 0) break;
+				// Keep the last provider viable when both first attempts consumed their full budget.
+				const reserve =
+					round === 1 && index === 0 && configured[1] && eligible(configured[1])
+						? FINAL_ATTEMPT_RESERVE_MS
+						: 0;
+				const timeoutMs = Math.min(limit, Math.max(remaining - reserve, Math.ceil(remaining / 2)));
+				if (index > 0 && !fallbackNotified) {
 					fallbackNotified = true;
 					onFallback?.("EMBEDDING_FALLBACK");
 				}
@@ -148,9 +157,12 @@ export class EmbeddingService {
 							responseIds = modelResponseIds(res);
 						},
 					);
-					const vector = normalizedVector(response);
+					const vector = normalizedVector(
+						response?.data?.length === 1 ? response.data[0]?.embedding : undefined,
+					);
 					attemptSignal.throwIfAborted();
-					providerCooldownUntil.delete(provider.name);
+					if ((providerCooldownUntil.get(provider.name) ?? 0) <= started)
+						providerCooldownUntil.delete(provider.name);
 					return vector;
 				} catch (error) {
 					event.http_status = error instanceof ModelRequestError ? error.status : undefined;
@@ -161,27 +173,13 @@ export class EmbeddingService {
 					signal?.throwIfAborted();
 					lastError = error instanceof Error ? error : new Error(String(error));
 					if (error instanceof ModelRequestError) {
-						const failedAt = Date.now();
-						if (!error.retryable) {
-							retryAt.set(provider, Infinity);
-							providerCooldownUntil.set(provider.name, failedAt + PERMANENT_ERROR_COOLDOWN_MS);
-						} else if (error.status === 429) {
-							const until = Math.min(
-								failedAt + MAX_COOLDOWN_MS,
-								Math.max(error.retryAt ?? 0, failedAt + RATE_LIMIT_COOLDOWN_MS),
-							);
-							providerCooldownUntil.set(provider.name, until);
-							// Avoid slamming a rate-limited provider twice within one search when an alternate exists.
-							if (configured.length > 1 || error.retryAt) {
-								retryAt.set(provider, error.retryAt ?? until);
-							}
-						} else if (error.retryAt) {
-							retryAt.set(provider, error.retryAt);
+						if (!error.retryable) rejected.add(provider);
+						const until = cooldownUntil(error, Date.now());
+						if (until)
 							providerCooldownUntil.set(
 								provider.name,
-								Math.min(error.retryAt, failedAt + MAX_COOLDOWN_MS),
+								Math.max(providerCooldownUntil.get(provider.name) ?? 0, until),
 							);
-						}
 					}
 				} finally {
 					event.elapsed_ms = Date.now() - started;

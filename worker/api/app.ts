@@ -1,6 +1,5 @@
 import { swaggerUI } from "@hono/swagger-ui";
 import { bodyLimit } from "hono/body-limit";
-import { logger as honoLogger } from "hono/logger";
 import { prettyJSON } from "hono/pretty-json";
 import { requestId } from "hono/request-id";
 import { timing } from "hono/timing";
@@ -30,11 +29,7 @@ apiApp.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", {
 	bearerFormat: "JWT",
 });
 
-// Callback URLs carry provider authorization codes. Keep those query strings out of request logs.
-const requestLogger = honoLogger();
-apiApp.use("*", (c, next) =>
-	c.req.path.startsWith("/api/oauth/") ? next() : requestLogger(c, next),
-);
+// Workers invocation logs redact query strings. Avoid duplicating raw URLs in console output.
 apiApp.use("*", bodyLimit({ maxSize: 512 * 1024 }));
 apiApp.use("*", requestId());
 apiApp.use("*", timing());

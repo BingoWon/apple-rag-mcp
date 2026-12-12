@@ -18,8 +18,6 @@ const ReplyMessageSchema = z.object({
 // Get contact messages with pagination and statistics
 app.get("/", async (c) => {
 	try {
-		logger.info("Admin fetching contact messages");
-
 		const { limit, offset } = parsePagination(c.req.query("limit"), c.req.query("offset"));
 
 		// Get total count
@@ -55,8 +53,6 @@ app.get("/", async (c) => {
 		)
 			.bind(limit, offset)
 			.all();
-
-		logger.info(`Contact messages retrieved: ${messages.results?.length || 0} of ${total}`);
 
 		return c.json({
 			success: true,
@@ -193,10 +189,6 @@ Reply: ${replyMessage.length > 200 ? `${replyMessage.substring(0, 200)}...` : re
 				`Failed to send Telegram notification: ${notificationError instanceof Error ? notificationError.message : String(notificationError)}`,
 			);
 		}
-
-		logger.info(
-			`Admin replied to message ${messageId} from user ${userId}, email sent: ${emailSent}`,
-		);
 
 		return c.json({
 			success: true,

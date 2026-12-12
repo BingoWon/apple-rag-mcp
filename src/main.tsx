@@ -16,6 +16,11 @@ import { AppRouter } from "./router";
 import "./i18n";
 import "./styles/globals.css";
 
+// Retire plaintext credentials left on this browser by earlier releases.
+try {
+	localStorage.removeItem("adminPassword");
+} catch {}
+
 const AccountOverlays = lazyWithRecovery(() => import("@/components/AccountOverlays"));
 
 function DeploymentSync() {

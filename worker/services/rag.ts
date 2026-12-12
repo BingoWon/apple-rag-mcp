@@ -1,19 +1,13 @@
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import { createModelAlertReporter } from "../services/model-alerts.js";
-import type {
-	AppConfig,
-	RAGQuery,
-	RAGResult,
-	SearchResult,
-	SearchTrace,
-} from "../services/types.js";
+import type { AppConfig, RAGQuery, RAGResult, SearchTrace } from "../services/types.js";
 import { logger } from "../shared/logger.js";
 import type { Env } from "../shared/types.js";
 import { DatabaseService } from "./database.js";
 import { EmbeddingService } from "./embedding.js";
 import { createModelUsageRecorder, type EmbeddingAttempt } from "./model-usage.js";
 import { RerankerService } from "./reranker.js";
-import { type RankedSearchResult, SearchEngine } from "./search-engine.js";
+import { SearchEngine } from "./search-engine.js";
 
 export class RAGService {
 	readonly database: DatabaseService;
@@ -72,10 +66,10 @@ export class RAGService {
 				{ resultCount, signal },
 			);
 			signal?.throwIfAborted();
-			const results = this.formatResults(search.results);
+			const { results } = search;
 			const elapsed = Date.now() - startTime;
 			logger.info(
-				`RAG query completed (${(elapsed / 1000).toFixed(1)}s) - results: ${results.length}, query: ${query.substring(0, 50)}`,
+				`RAG query completed (${(elapsed / 1000).toFixed(1)}s) - results: ${results.length}`,
 			);
 			result = {
 				success: true,
@@ -114,11 +108,14 @@ export class RAGService {
 	) {
 		const embeddingIssue =
 			!attempts.length || attempts.some((attempt) => attempt.outcome !== "success");
-		if (!embeddingIssue && !ranking && result) return;
+		const lostPath = result?.degradations.find((reason) => reason.endsWith("_UNAVAILABLE"));
+		if (!embeddingIssue && !ranking && result && !lostPath) return;
 		let status = "Search completed";
 		if (!result) status = "Search failed";
 		else if (result.degradations.includes("SEMANTIC_UNAVAILABLE")) status = "Keyword-only search";
 		else if (result.degradations.includes("KEYWORD_UNAVAILABLE")) status = "Semantic-only search";
+		else if (result.degradations.includes("RERANKING_UNAVAILABLE"))
+			status = "Search completed without reranking";
 		else if (embeddingIssue) status = "Search completed after embedding recovery";
 		const lines = [`${status}: results=${result?.count ?? 0}, elapsed_ms=${elapsedMs}`];
 		if (embeddingIssue) {
@@ -127,7 +124,9 @@ export class RAGService {
 				const detail = a.detail ? ` [${a.detail}]` : "";
 				return `#${a.attempt} ${a.provider} ${statusText} (${a.elapsed_ms}ms)${detail}`;
 			});
-			lines.push(`Embedding: ${steps.join(" → ") || "no provider configured"}`);
+			lines.push(
+				`Embedding: ${steps.join(" → ") || "no eligible provider (cooldown or missing configuration)"}`,
+			);
 		}
 		if (!result && fatalError) {
 			const detail =
@@ -139,7 +138,7 @@ export class RAGService {
 			lines.push(`Failure: ${detail.slice(0, 400)}`);
 		}
 		if (ranking) lines.push(ranking.message);
-		const dbAlertKey = !result && !embeddingIssue ? "database:search_failed" : null;
+		const dbAlertKey = lostPath ?? (!result && !embeddingIssue ? "database:search_failed" : null);
 		const embeddingAlertKey = embeddingIssue
 			? `embedding:${
 					attempts
@@ -148,20 +147,7 @@ export class RAGService {
 						.join(",") || "none"
 				}:${result ? (result.count > 0 ? "hits" : "empty") : "failed"}`
 			: null;
-		const key = `${ranking?.key ?? embeddingAlertKey ?? dbAlertKey ?? "search"}:${status}`;
+		const key = [ranking?.key, embeddingAlertKey, dbAlertKey, status].filter(Boolean).join(":");
 		this.reportFailure(key, lines.join("\n"), trace);
-	}
-
-	private formatResults(results: readonly RankedSearchResult[]): SearchResult[] {
-		return results.map((result) => ({
-			id: result.id,
-			url: result.url,
-			title: result.title,
-			content: result.content,
-			contentLength: result.content.length,
-			chunk_index: result.chunk_index,
-			total_chunks: result.total_chunks,
-			mergedChunkIndices: result.mergedChunkIndices,
-		}));
 	}
 }

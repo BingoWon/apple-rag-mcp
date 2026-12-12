@@ -5,6 +5,7 @@ export interface ContextVariables {
 	user: User;
 	userId: string;
 	webSessionId: string;
+	adminExpiresAt: number;
 }
 
 export interface AppEnv {
