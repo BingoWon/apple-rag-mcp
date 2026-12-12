@@ -227,7 +227,6 @@ class AppleAPIClient {
 							url: documentUrl,
 							data: null,
 							redirectTo: target,
-							error: "DOCUMENT_REDIRECTED",
 						};
 					}
 				}

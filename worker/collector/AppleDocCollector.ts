@@ -121,7 +121,7 @@ class AppleDocCollector {
 		const parsed = await this.contentProcessor.processDocuments(docs.filter((r) => r.data));
 		const results = new Map<string, BatchResult<DocumentContent>>();
 		for (const r of docs)
-			if (!r.data && !r.notModified)
+			if (!r.data && !r.notModified && !r.redirectTo)
 				results.set(r.url, { url: r.url, data: null, error: r.error || "Missing response" });
 		for (const r of parsed) results.set(r.url, r);
 		const pending = new Map<string, SubtitleProgress>();
@@ -134,17 +134,23 @@ class AppleDocCollector {
 		const previous = await this.dbManager.getRawDocuments(
 			records.filter((r) => byUrl.get(r.url)?.data && (r.content || r.title)).map((r) => r.id),
 		);
-		const links = new Set(docs.flatMap((r) => r.redirectTo ?? []));
+		const links = new Set<string>();
+		const observations: Observation[] = [];
 		const failures: { record: DatabaseRecord; error: string }[] = [];
 		const pages = [];
 		for (const record of records) {
 			if (notModifiedUrls.has(record.url) || pending.has(record.url)) continue;
+			const response = byUrl.get(record.url);
+			if (response?.redirectTo) {
+				links.add(response.redirectTo);
+				observations.push({ kind: "redirect", record, target: response.redirectTo });
+				continue;
+			}
 			const result = results.get(record.url);
 			if (!result?.data || (record.content?.trim() && !result.data.content.trim())) {
 				failures.push({ record, error: result?.error || "No usable replacement content" });
 				continue;
 			}
-			const response = byUrl.get(record.url);
 			const source = response?.data;
 			if (source && record.content?.trim() && docLayout(source) === "overview") {
 				const old = parseRawJson(previous.get(record.id));
@@ -223,7 +229,6 @@ class AppleDocCollector {
 			this.recordUsage,
 		);
 		let position = 0;
-		const observations: Observation[] = [];
 		for (const record of records) {
 			const progress = pending.get(record.url);
 			if (progress) observations.push({ record, kind: "subtitles", progress });

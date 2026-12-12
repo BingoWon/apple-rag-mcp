@@ -100,6 +100,7 @@ export class DatabaseService {
 	        SELECT id, url, title, content, chunk_index, total_chunks
 	        FROM chunks
 	        WHERE embedding IS NOT NULL
+	        AND url <> ALL(ARRAY(SELECT url FROM resolved_doc_redirects))
 	        ORDER BY embedding <=> ${JSON.stringify(queryEmbedding)}::halfvec
 	        LIMIT ${resultCount}
 	      `,
@@ -133,13 +134,14 @@ export class DatabaseService {
 		try {
 			const results = await this.withReconnect(
 				(sql) => sql`
-	        WITH exact AS MATERIALIZED (
+	        WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects), exact AS MATERIALIZED (
  SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE chunk_index=0 AND title IS NOT NULL AND lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1))=lower(split_part(trim(${query}::text),'(',1))
+ WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1))=lower(split_part(trim(${query}::text),'(',1))
  ORDER BY length(url),url,id LIMIT ${resultCount}
  ), candidates AS MATERIALIZED (
  SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
  WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ plainto_tsquery('simple',${query})
+ AND url NOT IN (SELECT url FROM retired)
  AND (SELECT count(*) FROM exact)<${resultCount}
  LIMIT ${Math.max(64, resultCount * 8)}
  ), ranked AS (
@@ -200,9 +202,7 @@ export class DatabaseService {
 		content: string;
 	} | null> {
 		const normalizedUrl = this.normalizeUrl(url);
-		const alternativeUrl = normalizedUrl.endsWith("/")
-			? normalizedUrl.slice(0, -1)
-			: `${normalizedUrl}/`;
+		const alternativeUrl = `${normalizedUrl}/`;
 		const doc = !normalizedUrl.includes("?") && isDocCPage(new URL(normalizedUrl));
 
 		try {
@@ -210,13 +210,15 @@ export class DatabaseService {
 				(sql) => sql`
 	        SELECT id, url, title, content
 	        FROM pages
-	        WHERE ${
+	        WHERE url = (
+					SELECT coalesce((SELECT canonical_url FROM resolved_doc_redirects d WHERE d.url=p.url),p.url)
+					FROM pages p WHERE ${
 						doc
 							? sql`url LIKE 'https://developer.apple.com/%' AND lower(url) IN (${normalizedUrl.toLowerCase()}, ${alternativeUrl.toLowerCase()})`
 							: sql`url IN (${normalizedUrl}, ${alternativeUrl})`
 					}
 	        ORDER BY length(url)
-	        LIMIT 1
+	        LIMIT 1)
 	      `,
 			);
 
@@ -261,8 +263,11 @@ export class DatabaseService {
  `,
 						alias: async (url) => {
 							const [alias] = await tx<{ canonical_url: string }[]>`
- SELECT a.canonical_url FROM web_page_aliases a JOIN catalog_nodes n ON n.url=a.canonical_url
- WHERE a.url=${url} AND a.expires_at>now()`;
+ SELECT a.canonical_url FROM (
+   SELECT canonical_url,0 priority FROM resolved_doc_redirects WHERE url=${url}
+   UNION ALL
+   SELECT canonical_url,1 priority FROM web_page_aliases WHERE url=${url} AND expires_at>now()
+ ) a JOIN catalog_nodes n ON n.url=a.canonical_url ORDER BY priority LIMIT 1`;
 							return alias?.canonical_url ?? null;
 						},
 					},

@@ -1,7 +1,7 @@
 {
 	"name": "apple-rag",
 	"description": "Search official Apple Developer documentation and WWDC video transcripts, browse SwiftUI and UIKit topics, and fetch source pages via remote MCP.",
-	"version": "5.19.2",
+	"version": "5.19.3",
 	"author": {
 		"name": "BingoWon",
 		"url": "https://apple-rag.com"

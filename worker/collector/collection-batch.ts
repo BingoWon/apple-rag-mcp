@@ -6,7 +6,6 @@ import type { DatabaseRecord } from "./types";
 type Failure =
 	| "missing_subtitles"
 	| "missing_json"
-	| "redirected"
 	| "unsupported"
 	| "empty_content"
 	| "embedding"
@@ -14,7 +13,6 @@ type Failure =
 export function classifyFailure(reason: string): Failure {
 	if (/^(NO_SUBTITLES|EMPTY_TRANSCRIPT):/.test(reason)) return "missing_subtitles";
 	if (reason.startsWith("DOCUMENT_JSON_UNAVAILABLE:")) return "missing_json";
-	if (reason === "DOCUMENT_REDIRECTED") return "redirected";
 	if (reason.startsWith("UNSUPPORTED_DOCUMENT:")) return "unsupported";
 	if (reason === "No usable replacement content") return "empty_content";
 	return "transient";
@@ -29,6 +27,7 @@ interface IndexedChunk {
 export type Observation = { record: DatabaseRecord } & (
 	| { kind: "subtitles"; progress: SubtitleProgress }
 	| { kind: "not_modified" }
+	| { kind: "redirect"; target: string }
 	| { kind: "failed"; failure: Failure }
 	| { kind: "removed"; event: DetectedDocChange | null }
 	| {
@@ -49,11 +48,17 @@ export interface CollectionBatch {
 	observations: Observation[];
 }
 
-function revisitMinutes(item: Observation, source: CollectionBatch["source"]): number | null {
+function revisitMinutes(
+	item: Observation,
+	source: CollectionBatch["source"],
+	pending: boolean,
+): number | null {
 	if (item.kind === "subtitles") return 1;
-	if (item.kind === "failed") {
-		if (item.failure === "missing_subtitles" || item.failure === "redirected") return 30 * 1440;
-		if (item.failure === "missing_json" || item.failure === "unsupported") return 7 * 1440;
+	if (item.kind === "redirect" && !pending) return 30 * 1440;
+	if (item.kind === "failed" && item.failure === "missing_subtitles") return 30 * 1440;
+	if (item.kind === "failed" && (item.failure === "missing_json" || item.failure === "unsupported"))
+		return 7 * 1440;
+	if (item.kind === "failed" || pending) {
 		const delays = [15, 60, 360, 1440, 7 * 1440];
 		return delays[Math.min(item.record.check_failures, delays.length - 1)];
 	}
@@ -61,6 +66,31 @@ function revisitMinutes(item: Observation, source: CollectionBatch["source"]): n
 	if (source === "sweep" && item.kind === "document" && item.event?.significance === "high")
 		return 1440;
 	return null;
+}
+
+// Only retire the previous index when an indexed destination is available.
+// Resolve a navigation-only intermediate to its existing canonical document.
+async function saveRedirects(
+	sql: postgres.TransactionSql,
+	redirects: Extract<Observation, { kind: "redirect" }>[],
+) {
+	if (!redirects.length) return new Set<string>();
+	const saved = await sql<{ url: string }[]>`INSERT INTO doc_redirects(url,target)
+		SELECT r.url,CASE WHEN octet_length(p.content)>0 THEN p.url ELSE d.canonical_url END
+		FROM unnest(${redirects.map((o) => o.record.url)}::text[],${redirects.map((o) => o.target)}::text[]) r(url,target)
+		JOIN pages p ON p.url LIKE 'https://developer.apple.com/%' AND lower(p.url)=r.target
+		LEFT JOIN resolved_doc_redirects d ON d.url=p.url
+		WHERE p.url<>r.url AND (
+			(octet_length(p.content)>0 AND EXISTS (SELECT FROM chunks c WHERE c.url=p.url AND c.embedding IS NOT NULL))
+			OR (coalesce(octet_length(p.content),0)=0 AND d.canonical_url<>r.url)
+		)
+		ON CONFLICT(url) DO UPDATE SET target=excluded.target RETURNING url`;
+	if (!saved.length) return new Set<string>();
+	// The final graph includes the entire batch. Cycles never become active.
+	const resolved = await sql<
+		{ url: string }[]
+	>`SELECT url FROM resolved_doc_redirects WHERE url=ANY(${saved.map((r) => r.url)}::text[])`;
+	return new Set(resolved.map((r) => r.url));
 }
 
 export async function saveObservations(sql: postgres.TransactionSql, batch: CollectionBatch) {
@@ -104,7 +134,8 @@ export async function saveObservations(sql: postgres.TransactionSql, batch: Coll
 			modified: d.modified,
 			replaced: d.chunks !== null,
 		}));
-		await sql`UPDATE pages p SET
+		await sql`WITH independent AS (DELETE FROM doc_redirects WHERE url=ANY(${docs.map((o) => o.record.url)}::text[]))
+			UPDATE pages p SET
 			title=d.title,content=d.content,raw_json=d.raw::jsonb,http_etag=d.etag,source_modified_at=d.modified,
 			updated_at=CASE WHEN d.replaced OR (p.raw_json IS DISTINCT FROM d.raw::jsonb AND p.raw_json IS DISTINCT FROM to_jsonb(d.raw))
 				THEN now() ELSE p.updated_at END
@@ -114,22 +145,29 @@ export async function saveObservations(sql: postgres.TransactionSql, batch: Coll
 				OR (p.raw_json IS DISTINCT FROM d.raw::jsonb AND p.raw_json IS DISTINCT FROM to_jsonb(d.raw)))`;
 	}
 
+	const redirects = applied.filter((o) => o.kind === "redirect");
+	const verified = await saveRedirects(sql, redirects);
 	const checks = applied
 		.filter((o) => o.kind !== "removed")
-		.map((o) => ({
-			id: o.record.id,
-			error: o.kind === "failed" ? o.failure : null,
-			progress: o.kind === "subtitles" ? o.progress : null,
-			minutes: revisitMinutes(o, source),
-		}));
+		.map((o) => {
+			const pending = o.kind === "redirect" && !verified.has(o.record.url);
+			return {
+				id: o.record.id,
+				error: o.kind === "failed" ? o.failure : pending ? "redirect_pending" : null,
+				redirect: o.kind === "redirect",
+				progress: o.kind === "subtitles" ? o.progress : null,
+				minutes: revisitMinutes(o, source, pending),
+			};
+		});
 	if (checks.length) {
 		const rows = await sql`UPDATE pages p SET
 			check_failures=CASE WHEN d.error IS NULL THEN 0 ELSE p.check_failures+1 END,
 			check_error=d.error,
+			http_etag=CASE WHEN d.redirect THEN NULL ELSE p.http_etag END,
  subtitle_progress=CASE WHEN d.error IN ('transient','embedding') THEN p.subtitle_progress ELSE d.progress END,
  last_checked_at=CASE WHEN d.error IS NULL AND d.progress IS NULL THEN now() ELSE p.last_checked_at END,
 			next_check_at=now()+d.minutes*interval '1 minute'
-			FROM jsonb_to_recordset(${JSON.stringify(checks)}::text::jsonb) AS d(id uuid,error text,progress jsonb,minutes int)
+			FROM jsonb_to_recordset(${JSON.stringify(checks)}::text::jsonb) AS d(id uuid,error text,redirect boolean,progress jsonb,minutes int)
 			WHERE p.id=d.id RETURNING p.id`;
 		if (rows.length !== checks.length) throw Error("Incomplete page observation");
 	}
@@ -152,8 +190,8 @@ export async function saveObservations(sql: postgres.TransactionSql, batch: Coll
 			claimed: observations.length,
 			notModified,
 			updated: replaced.length,
-			unchanged: docs.length - replaced.length + notModified,
-			failed: applied.filter((o) => o.kind === "failed").length,
+			unchanged: docs.length - replaced.length + notModified + verified.size,
+			failed: checks.filter((row) => row.error !== null).length,
 			deleted: removed.length,
 			stale: observations.length - applied.length,
 			totalChunks: chunks.length,
