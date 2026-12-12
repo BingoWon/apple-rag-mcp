@@ -4,6 +4,7 @@ import { chunkText } from "./Chunker.js";
 import { ContentProcessor } from "./ContentProcessor.js";
 import { createRemovedDocChange, detectDocumentChange, parseRawJson } from "./change-detector.js";
 import { classifyFailure, type Observation } from "./collection-batch";
+import { docLayout } from "./doc-layout";
 import { createEmbeddings } from "./EmbeddingProvider.js";
 import type { SubtitleProgress } from "./hls-subtitles";
 import type { PostgreSQLManager } from "./PostgreSQLManager.js";
@@ -145,11 +146,11 @@ class AppleDocCollector {
 			}
 			const response = byUrl.get(record.url);
 			const source = response?.data;
-			if (source && !source.primaryContentSections?.length && record.content?.trim()) {
+			if (source && record.content?.trim() && docLayout(source) === "overview") {
 				const old = parseRawJson(previous.get(record.id));
 				if (
 					!old ||
-					(Array.isArray(old.primaryContentSections) && old.primaryContentSections.length) ||
+					docLayout(old) !== "overview" ||
 					(Array.isArray(old.topicSections) &&
 						old.topicSections.length &&
 						!source.topicSections?.length)

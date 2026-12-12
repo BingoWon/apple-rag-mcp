@@ -1,4 +1,5 @@
 import { readText } from "./read-text.js";
+import { isDocCPage } from "./url-utils.js";
 
 export class UnsafeUrlError extends Error {}
 
@@ -35,8 +36,8 @@ export function publicUrl(input: string): string {
 	if (APPLE_HOSTS.has(url.hostname)) {
 		url.protocol = "https:";
 		if (
-			url.hostname === "developer.apple.com" &&
-			/^\/(?:documentation|videos\/play)(?:\/|$)/i.test(url.pathname)
+			isDocCPage(url) ||
+			(url.hostname === "developer.apple.com" && /^\/videos\/play(?:\/|$)/i.test(url.pathname))
 		) {
 			url.pathname = url.pathname.replace(/\/+$/, "").toLowerCase() || "/";
 		}

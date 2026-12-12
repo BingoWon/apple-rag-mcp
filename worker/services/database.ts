@@ -10,6 +10,7 @@ import {
 	isConnectTimeoutError,
 	isTransientPostgresConnectionError,
 } from "../shared/postgres-retry.js";
+import { isDocCPage } from "../shared/url-utils.js";
 import { browseCatalog, type CatalogPage } from "./catalog.js";
 import type { StoredWebPage } from "./page-reader.js";
 
@@ -202,9 +203,7 @@ export class DatabaseService {
 		const alternativeUrl = normalizedUrl.endsWith("/")
 			? normalizedUrl.slice(0, -1)
 			: `${normalizedUrl}/`;
-		const doc =
-			normalizedUrl.startsWith("https://developer.apple.com/documentation/") &&
-			!normalizedUrl.includes("?");
+		const doc = !normalizedUrl.includes("?") && isDocCPage(new URL(normalizedUrl));
 
 		try {
 			const results = await this.withReconnect(

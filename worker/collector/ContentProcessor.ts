@@ -1,4 +1,5 @@
 import { normalizeAppleUrl } from "../shared/url-utils.js";
+import { docLayout } from "./doc-layout";
 import type { AppleAPIResponse, BatchResult, DocumentContent } from "./types/index.js";
 import { BatchErrorHandler } from "./utils/batch-error-handler.js";
 
@@ -40,7 +41,9 @@ class ContentProcessor {
 
 	private cleanAndSeparateContent(doc: AppleAPIResponse) {
 		const summary = this.renderSummary(doc.abstract, doc.references);
-		if (doc.primaryContentSections?.length) {
+		const layout = docLayout(doc);
+		if (!layout) throw new Error("UNSUPPORTED_DOCUMENT:No readable sections");
+		if (layout === "article") {
 			return {
 				titles: this.extractTitleContent(doc, summary),
 				content: this.extractMainContent(doc),

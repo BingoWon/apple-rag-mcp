@@ -6,6 +6,7 @@ import type { DatabaseService } from "../services/types.js";
 import { logger } from "../shared/logger.js";
 import { readText } from "../shared/read-text.js";
 import type { Env } from "../shared/types.js";
+import { isDocCPage } from "../shared/url-utils.js";
 import {
 	assertPublicHost,
 	canCacheUrl,
@@ -205,10 +206,7 @@ export class PageReader {
 			if (stored?.content?.trim())
 				return { ...stored, source: "apple", provider: "index", status: 200 };
 		}
-		if (
-			new URL(finalUrl).hostname === "developer.apple.com" &&
-			new URL(finalUrl).pathname.startsWith("/documentation/")
-		) {
+		if (isDocCPage(new URL(finalUrl))) {
 			const [raw] = await new AppleAPIClient().fetchDocuments([finalUrl], signal);
 			signal.throwIfAborted();
 			if (raw?.data) {

@@ -1,5 +1,6 @@
 import { readText } from "../shared/read-text.js";
 import { normalizeAppleUrl } from "../shared/url-utils.js";
+import { docLayout } from "./doc-layout";
 import {
 	decodeHtmlEntities,
 	extractHlsSourceUrl,
@@ -245,7 +246,7 @@ class AppleAPIClient {
 			const responseEtag = response.headers.get("etag");
 			const lastModified = response.headers.get("last-modified");
 			const data = JSON.parse(await readText(response)) as AppleAPIResponse;
-			this.validateDocumentData(data);
+			if (!docLayout(data)) throw new Error("UNSUPPORTED_DOCUMENT:No readable sections");
 			return {
 				url: documentUrl,
 				data,
@@ -286,51 +287,6 @@ class AppleAPIClient {
 			return `${AppleAPIClient.API_ENDPOINTS.default}${path}.json${urlObj.search}`;
 		} catch (error) {
 			throw new Error(`Invalid URL: ${error instanceof Error ? error.message : "Unknown error"}`);
-		}
-	}
-
-	private validateDocumentData(data: unknown): void {
-		if (!data || typeof data !== "object") {
-			throw new Error("Invalid response: not an object");
-		}
-		const record = data as AppleAPIResponse;
-		if (!record.metadata || typeof record.metadata !== "object") {
-			throw new Error("Invalid response: missing metadata field");
-		}
-
-		// A DocC framework or generated collection can consist entirely of topics.
-		const sections = record.primaryContentSections ?? [];
-		if (!Array.isArray(sections)) throw new Error("Invalid response: malformed sections");
-		if (!sections.length) {
-			if (
-				(record.kind === "symbol" || record.kind === "article") &&
-				record.identifier?.url?.startsWith("doc://") &&
-				record.metadata.title?.trim() &&
-				(record.topicSections?.length || record.abstract?.length)
-			)
-				return;
-			throw new Error("UNSUPPORTED_DOCUMENT:No readable sections");
-		}
-
-		const hasSubstantialContent = sections.some((section) => {
-			const kind = section.kind || section.type;
-
-			// Exclude mentions-only sections
-			if (kind === "mentions") return false;
-
-			// Check content sections for non-link content
-			if (kind === "content" && section.content) {
-				return section.content.some(
-					(item: unknown) => (item as Record<string, unknown>).type !== "links",
-				);
-			}
-
-			// Other section types are considered substantial
-			return true;
-		});
-
-		if (!hasSubstantialContent) {
-			throw new Error("UNSUPPORTED_DOCUMENT:Only contains mentions or link lists");
 		}
 	}
 }
