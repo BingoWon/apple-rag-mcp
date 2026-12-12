@@ -45,6 +45,7 @@ interface BatchResult<T> {
 	readonly url: string;
 	readonly data: T | null;
 	readonly error?: string;
+	readonly redirectTo?: string;
 	readonly notModified?: boolean;
 	readonly etag?: string | null;
 	readonly lastModified?: string | null;
@@ -60,8 +61,17 @@ interface ContentSection {
 	readonly level?: number;
 }
 
-// Apple API response interface
+interface DocInline {
+	readonly type: string;
+	readonly text?: string;
+	readonly code?: string;
+	readonly identifier?: string;
+	readonly inlineContent?: readonly DocInline[];
+}
+
 interface AppleAPIResponse {
+	readonly kind?: string;
+	readonly identifier?: { readonly url?: string };
 	readonly metadata: {
 		readonly title?: string;
 		readonly roleHeading?: string;
@@ -72,15 +82,21 @@ interface AppleAPIResponse {
 			readonly beta?: boolean;
 		}>;
 	};
-	readonly abstract?: ReadonlyArray<{
-		readonly text: string;
+	readonly abstract?: readonly DocInline[];
+	readonly topicSections?: ReadonlyArray<{
+		readonly title?: string;
+		readonly abstract?: readonly DocInline[];
+		readonly identifiers?: readonly string[];
 	}>;
 	readonly primaryContentSections?: ReadonlyArray<ContentSection>;
 	readonly references?: Record<
 		string,
 		{
+			readonly type?: string;
 			readonly title?: string;
 			readonly url?: string;
+			readonly abstract?: readonly DocInline[];
+			readonly fragments?: ReadonlyArray<{ readonly text: string }>;
 		}
 	>;
 }

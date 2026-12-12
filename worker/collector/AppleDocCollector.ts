@@ -2,7 +2,7 @@ import type { ModelUsageRecorder } from "../services/model-usage.js";
 import { AppleAPIClient } from "./AppleAPIClient.js";
 import { chunkText } from "./Chunker.js";
 import { ContentProcessor } from "./ContentProcessor.js";
-import { createRemovedDocChange, detectDocumentChange } from "./change-detector.js";
+import { createRemovedDocChange, detectDocumentChange, parseRawJson } from "./change-detector.js";
 import { classifyFailure, type Observation } from "./collection-batch";
 import { createEmbeddings } from "./EmbeddingProvider.js";
 import type { SubtitleProgress } from "./hls-subtitles";
@@ -116,18 +116,8 @@ class AppleDocCollector {
 		]);
 
 		const notModifiedUrls = new Set(docs.filter((r) => r.notModified).map((r) => r.url));
-		const httpMeta = new Map(
-			docs.map((r) => [
-				r.url,
-				{
-					etag: r.etag ?? null,
-					sourceModifiedAt: parseHttpDate(r.lastModified),
-				},
-			]),
-		);
-
+		const byUrl = new Map(docs.map((r) => [r.url, r]));
 		const parsed = await this.contentProcessor.processDocuments(docs.filter((r) => r.data));
-		const raw = new Map(docs.filter((r) => r.data).map((r) => [r.url, JSON.stringify(r.data)]));
 		const results = new Map<string, BatchResult<DocumentContent>>();
 		for (const r of docs)
 			if (!r.data && !r.notModified)
@@ -139,7 +129,11 @@ class AppleDocCollector {
 			else results.set(r.url, { ...r, data: r.data ? { ...r.data, extractedUrls: [] } : null });
 		}
 
-		const links = new Set<string>();
+		// Fetch previous source before accepting a summary in place of a full article.
+		const previous = await this.dbManager.getRawDocuments(
+			records.filter((r) => byUrl.get(r.url)?.data && (r.content || r.title)).map((r) => r.id),
+		);
+		const links = new Set(docs.flatMap((r) => r.redirectTo ?? []));
 		const failures: { record: DatabaseRecord; error: string }[] = [];
 		const pages = [];
 		for (const record of records) {
@@ -149,15 +143,30 @@ class AppleDocCollector {
 				failures.push({ record, error: result?.error || "No usable replacement content" });
 				continue;
 			}
+			const response = byUrl.get(record.url);
+			const source = response?.data;
+			if (source && !source.primaryContentSections?.length && record.content?.trim()) {
+				const old = parseRawJson(previous.get(record.id));
+				if (
+					!old ||
+					(Array.isArray(old.primaryContentSections) && old.primaryContentSections.length) ||
+					(Array.isArray(old.topicSections) &&
+						old.topicSections.length &&
+						!source.topicSections?.length)
+				) {
+					failures.push({ record, error: "UNSUPPORTED_DOCUMENT:Incomplete replacement" });
+					continue;
+				}
+			}
 			const { title, content, extractedUrls } = result.data;
 			for (const link of extractedUrls) links.add(link);
 			pages.push({
 				record,
 				title,
 				content,
-				raw_json: raw.get(record.url) ?? null,
-				http_etag: httpMeta.get(record.url)?.etag ?? null,
-				source_modified_at: httpMeta.get(record.url)?.sourceModifiedAt ?? null,
+				raw_json: source ? JSON.stringify(source) : null,
+				http_etag: response?.etag ?? null,
+				source_modified_at: parseHttpDate(response?.lastModified),
 				chunks: chunkText(content, title),
 			});
 		}
@@ -204,15 +213,6 @@ class AppleDocCollector {
 			}),
 		);
 
-		// A document can change its availability or topics without changing its rendered
-		// title or body. Compare the source before advancing the ETag, even for those pages.
-		const previous = this.config.forceUpdateAll
-			? new Map<string, unknown>()
-			: await this.dbManager.getRawDocuments(
-					pages
-						.filter((p) => p.raw_json && (p.record.content || p.record.title))
-						.map((p) => p.record.id),
-				);
 		const toIndex = pages.filter((p) => !unchanged.has(p));
 		const { vectors, error: embeddingFailure } = await createEmbeddings(
 			toIndex.flatMap((p) =>

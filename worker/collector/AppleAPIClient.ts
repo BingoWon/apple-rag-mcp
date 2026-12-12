@@ -1,4 +1,5 @@
 import { readText } from "../shared/read-text.js";
+import { normalizeAppleUrl } from "../shared/url-utils.js";
 import {
 	decodeHtmlEntities,
 	extractHlsSourceUrl,
@@ -215,7 +216,22 @@ class AppleAPIClient {
 					redirect: "manual",
 				});
 				await page.body?.cancel();
+				// Discover the canonical page under its own URL. A redirect must never
+				// copy the new body into the old page or authorize removing it.
+				const location = page.headers.get("location");
+				if ((page.status === 301 || page.status === 308) && location) {
+					const target = normalizeAppleUrl(new URL(location, documentUrl).href);
+					if (target && target !== normalizeAppleUrl(documentUrl)) {
+						return {
+							url: documentUrl,
+							data: null,
+							redirectTo: target,
+							error: "DOCUMENT_REDIRECTED",
+						};
+					}
+				}
 				if (!AppleAPIClient.PERMANENT_ERROR_CODES.includes(page.status)) {
+					if (page.status >= 400) throw new Error(`HTTP ${page.status}: ${page.statusText}`);
 					throw new Error(`DOCUMENT_JSON_UNAVAILABLE:${response.status}:${documentUrl}`);
 				}
 				throw new Error(`PERMANENT_ERROR:${response.status}:${documentUrl}`);
@@ -248,7 +264,9 @@ class AppleAPIClient {
 	private convertUrlToJsonApi(url: string): string {
 		try {
 			const urlObj = new URL(url);
-			const path = urlObj.pathname.replace(/\/$/, "");
+			const path = urlObj.pathname
+				.replace(/\/$/, "")
+				.replace(/^\/documentation\/docc(?=\/|$)/i, "/documentation/docc");
 
 			// Special case for specific URL that needs swift.org endpoint
 			if (
@@ -275,18 +293,23 @@ class AppleAPIClient {
 		if (!data || typeof data !== "object") {
 			throw new Error("Invalid response: not an object");
 		}
-		const record = data as Record<string, unknown>;
-		if (!record.primaryContentSections) {
-			throw new Error("UNSUPPORTED_DOCUMENT:Missing primaryContentSections field");
-		}
-		if (!record.metadata) {
+		const record = data as AppleAPIResponse;
+		if (!record.metadata || typeof record.metadata !== "object") {
 			throw new Error("Invalid response: missing metadata field");
 		}
 
-		// Content quality validation - check for substantial content
-		const sections = record.primaryContentSections;
-		if (!Array.isArray(sections) || sections.length === 0) {
-			throw new Error("UNSUPPORTED_DOCUMENT:Empty sections");
+		// A DocC framework or generated collection can consist entirely of topics.
+		const sections = record.primaryContentSections ?? [];
+		if (!Array.isArray(sections)) throw new Error("Invalid response: malformed sections");
+		if (!sections.length) {
+			if (
+				(record.kind === "symbol" || record.kind === "article") &&
+				record.identifier?.url?.startsWith("doc://") &&
+				record.metadata.title?.trim() &&
+				(record.topicSections?.length || record.abstract?.length)
+			)
+				return;
+			throw new Error("UNSUPPORTED_DOCUMENT:No readable sections");
 		}
 
 		const hasSubstantialContent = sections.some((section) => {

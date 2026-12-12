@@ -38,16 +38,55 @@ class ContentProcessor {
 		});
 	}
 
-	private cleanAndSeparateContent(docData: AppleAPIResponse): {
-		titles: string;
-		content: string;
-	} {
-		const titles = this.extractTitleContent(docData);
-		const content = this.extractMainContent(docData);
-		return { titles, content };
+	private cleanAndSeparateContent(doc: AppleAPIResponse) {
+		const summary = this.renderSummary(doc.abstract, doc.references);
+		if (doc.primaryContentSections?.length) {
+			return {
+				titles: this.extractTitleContent(doc, summary),
+				content: this.extractMainContent(doc),
+			};
+		}
+
+		// Only the topics explicitly grouped by Apple belong to this page. The
+		// references table also contains parents, siblings and unrelated assets.
+		const paragraphs = summary.trim() ? [summary.trim()] : [];
+		let substantive = paragraphs.length > 0;
+		for (const section of doc.topicSections ?? []) {
+			const intro = this.renderSummary(section.abstract, doc.references).trim();
+			const entries: string[] = [];
+			for (const id of section.identifiers ?? []) {
+				const ref = doc.references?.[id];
+				if (ref?.type !== "topic") continue;
+				const signature = ref.fragments
+					?.map((fragment) => fragment.text)
+					.join("")
+					.trim();
+				const label = signature ? `\`${signature}\`` : ref.title?.trim();
+				if (!label) continue;
+				const description = this.renderSummary(ref.abstract, doc.references).trim();
+				substantive ||= Boolean(signature || description);
+				entries.push(description ? `- ${label} — ${description}` : `- ${label}`);
+			}
+			if (!intro && !entries.length) continue;
+			if (section.title?.trim()) paragraphs.push(`## ${section.title.trim()}`);
+			if (intro) {
+				substantive = true;
+				paragraphs.push(intro);
+			}
+			if (entries.length) paragraphs.push(entries.join("\n"));
+		}
+		if (!substantive) throw Error("UNSUPPORTED_DOCUMENT:No descriptions or declarations");
+		return { titles: this.extractTitleContent(doc), content: paragraphs.join("\n\n") };
 	}
 
-	private extractTitleContent(docData: AppleAPIResponse): string {
+	private renderSummary(
+		nodes: AppleAPIResponse["abstract"],
+		references: AppleAPIResponse["references"],
+	) {
+		return nodes?.map((node) => this.renderInlineContent(node, references ?? {})).join("") ?? "";
+	}
+
+	private extractTitleContent(docData: AppleAPIResponse, summary?: string): string {
 		const parts = [];
 
 		// Combine roleHeading and title for better readability
@@ -59,15 +98,7 @@ class ContentProcessor {
 			parts.push(docData.metadata.roleHeading);
 		}
 
-		// Add abstract as description
-		if (docData.abstract?.length && docData.abstract.length > 0) {
-			const abstractText = docData.abstract
-				.map((item) => this.renderInlineContent(item, docData.references ?? {}))
-				.join("");
-			if (abstractText.trim()) {
-				parts.push(`\n${abstractText}`);
-			}
-		}
+		if (summary?.trim()) parts.push(`\n${summary}`);
 
 		// Add platform information with clear formatting
 		if (docData.metadata.platforms?.length && docData.metadata.platforms.length > 0) {

@@ -65,7 +65,7 @@ function preview(text: string, truncated = false) {
 }
 const MAX_LCS_LINES = 450;
 
-function parseRawJson(raw: unknown): Record<string, unknown> | null {
+export function parseRawJson(raw: unknown): Record<string, unknown> | null {
 	if (!raw) return null;
 	if (typeof raw === "string") {
 		try {

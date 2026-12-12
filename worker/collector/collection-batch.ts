@@ -3,10 +3,19 @@ import type { DetectedDocChange } from "./change-detector";
 import type { SubtitleProgress } from "./hls-subtitles";
 import type { DatabaseRecord } from "./types";
 
-type Failure = "missing_subtitles" | "missing_json" | "empty_content" | "embedding" | "transient";
+type Failure =
+	| "missing_subtitles"
+	| "missing_json"
+	| "redirected"
+	| "unsupported"
+	| "empty_content"
+	| "embedding"
+	| "transient";
 export function classifyFailure(reason: string): Failure {
 	if (/^(NO_SUBTITLES|EMPTY_TRANSCRIPT):/.test(reason)) return "missing_subtitles";
 	if (reason.startsWith("DOCUMENT_JSON_UNAVAILABLE:")) return "missing_json";
+	if (reason === "DOCUMENT_REDIRECTED") return "redirected";
+	if (reason.startsWith("UNSUPPORTED_DOCUMENT:")) return "unsupported";
 	if (reason === "No usable replacement content") return "empty_content";
 	return "transient";
 }
@@ -43,8 +52,8 @@ export interface CollectionBatch {
 function revisitMinutes(item: Observation, source: CollectionBatch["source"]): number | null {
 	if (item.kind === "subtitles") return 1;
 	if (item.kind === "failed") {
-		if (item.failure === "missing_subtitles") return 30 * 1440;
-		if (item.failure === "missing_json") return 7 * 1440;
+		if (item.failure === "missing_subtitles" || item.failure === "redirected") return 30 * 1440;
+		if (item.failure === "missing_json" || item.failure === "unsupported") return 7 * 1440;
 		const delays = [15, 60, 360, 1440, 7 * 1440];
 		return delays[Math.min(item.record.check_failures, delays.length - 1)];
 	}

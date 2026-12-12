@@ -202,14 +202,21 @@ export class DatabaseService {
 		const alternativeUrl = normalizedUrl.endsWith("/")
 			? normalizedUrl.slice(0, -1)
 			: `${normalizedUrl}/`;
+		const doc =
+			normalizedUrl.startsWith("https://developer.apple.com/documentation/") &&
+			!normalizedUrl.includes("?");
 
 		try {
 			const results = await this.withReconnect(
 				(sql) => sql`
 	        SELECT id, url, title, content
 	        FROM pages
-	        WHERE url IN (${normalizedUrl}, ${alternativeUrl})
-	        ORDER BY CASE WHEN url = ${normalizedUrl} THEN 0 ELSE 1 END
+	        WHERE ${
+						doc
+							? sql`url LIKE 'https://developer.apple.com/%' AND lower(url) IN (${normalizedUrl.toLowerCase()}, ${alternativeUrl.toLowerCase()})`
+							: sql`url IN (${normalizedUrl}, ${alternativeUrl})`
+					}
+	        ORDER BY length(url)
 	        LIMIT 1
 	      `,
 			);
@@ -321,7 +328,8 @@ export class DatabaseService {
 		await this.withReconnect(
 			(sql) => sql`
 			INSERT INTO pages (url,collect_count,next_check_at) VALUES (${url},0,now())
- ON CONFLICT (url) DO UPDATE SET next_check_at=now()
+ ON CONFLICT (lower(url)) WHERE url LIKE 'https://developer.apple.com/%'
+ DO UPDATE SET next_check_at=now()
  WHERE coalesce(pages.content,'')='' AND (pages.next_check_at IS NULL OR (
   pages.check_error IS NOT NULL AND pages.last_attempt_at<now()-interval '20 minutes' AND pages.next_check_at>now()
  ))
