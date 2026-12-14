@@ -28,7 +28,6 @@ export class DatabaseService {
 				idle_timeout: 30,
 				connect_timeout: 5,
 				prepare: false,
-				fetch_types: false,
 				transform: {
 					undefined: null,
 				},
@@ -46,7 +45,6 @@ export class DatabaseService {
 			connect_timeout: 5,
 			max_lifetime: 60 * 30,
 			prepare: false,
-			fetch_types: false,
 			connection: {
 				application_name: "apple-rag-mcp",
 				statement_timeout: 15_000,
@@ -261,7 +259,7 @@ export class DatabaseService {
      FROM unnest(n.members[${offset + 1}:${offset + limit}]) WITH ORDINALITY s(url, ord)
      JOIN catalog_nodes t ON t.url = s.url
    ), '[]'::jsonb) AS members
- FROM catalog_nodes n WHERE n.url = ANY(ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(urls)}::jsonb)))
+ FROM catalog_nodes n WHERE n.url = ANY(${urls}::text[])
  `,
 			sections: async (url: string, fragment: string) => tx<{ url: string; total: number }[]>`
  SELECT s.url, count(*) OVER()::integer AS total FROM catalog_nodes n
