@@ -28,7 +28,7 @@ export class RequestTiming {
 	toHeader(): string {
 		const entries = [
 			...this.entries,
-			{ name: "total", dur: Math.max(0, Date.now() - this.startedAt) },
+			{ name: "worker", dur: Math.max(0, Date.now() - this.startedAt) },
 		];
 		return entries
 			.map((entry) => {

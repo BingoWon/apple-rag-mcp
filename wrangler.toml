@@ -13,7 +13,7 @@ FORCE_UPDATE_ALL = "false"
 MODEL_COST_CNY_PER_USD = "6.7152"
 
 [placement]
-mode = "smart"
+region = "gcp:us-south1"
 
 [assets]
 directory = "./dist"
