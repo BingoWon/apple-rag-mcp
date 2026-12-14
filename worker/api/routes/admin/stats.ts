@@ -4,9 +4,12 @@ import type {
 	AdminMetricStats,
 	AdminModelCosts,
 	AdminStatsQuery,
+	AdminToolLatency,
+	AdminToolLatencySeries,
 	ModelCostCategory,
 	ModelCostCurrency,
 } from "../../../../shared/admin-stats.js";
+import { TOOL_KINDS, type ToolKind } from "../../../../shared/tool-activity.js";
 import { TOOL_CHANNELS, type ToolChannel } from "../../../../shared/tool-channels.js";
 import { emptyOutcomes, TOOL_OUTCOMES } from "../../../../shared/tool-outcomes.js";
 import { MICROSOFT_DECISION_MODEL } from "../../../services/model-usage.js";
@@ -111,6 +114,22 @@ const modelCostsSchema = z.object({
 		}),
 	),
 });
+const latencyPointSchema = z.object({
+	date: z.string(),
+	samples: z.number(),
+	p50_ms: z.number().nullable(),
+	p95_ms: z.number().nullable(),
+	avg_ms: z.number().nullable(),
+	max_ms: z.number().nullable(),
+});
+const latencySeriesSchema = z.object({
+	samples: z.number(),
+	p50_ms: z.number().nullable(),
+	p95_ms: z.number().nullable(),
+	avg_ms: z.number().nullable(),
+	max_ms: z.number().nullable(),
+	points: z.array(latencyPointSchema),
+});
 const errorSchema = z.object({
 	success: z.boolean(),
 	error: z.object({ code: z.string(), message: z.string() }),
@@ -149,6 +168,11 @@ const statsRoute = createRoute({
 								receipts: z.record(z.string(), metricSchema),
 							}),
 							channels: z.object({ mcp: metricSchema, cli: metricSchema, unknown: metricSchema }),
+							latency: z.object({
+								search: latencySeriesSchema,
+								fetch: latencySeriesSchema,
+								browse: latencySeriesSchema,
+							}),
 							metrics: z.object({
 								users: metricSchema,
 								tokens: metricSchema,
@@ -431,25 +455,89 @@ app.openapi(statsRoute, async (c) => {
 			 ${query.channel ? "AND channel = ?" : ""}
 			 GROUP BY bucket, cost_category, currency`,
 		).bind(MICROSOFT_DECISION_MODEL, start, end, ...(query.channel ? [query.channel] : []));
-		const [receipts, billingPeople, billingTotals, billingSync, modelRows, modelCoverage] =
-			await c.env.DB.batch<Record<string, unknown>>([
-				c.env.DB.prepare(
-					`SELECT strftime('${format}',paid_at,'+8 hours') AS bucket, currency, SUM(amount_paid) AS amount FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY bucket,currency`,
-				).bind(start, end),
-				c.env.DB.prepare(
-					`SELECT strftime('${format}',paid_at,'+8 hours') AS bucket, billing_reason, COUNT(DISTINCT customer_key) AS count FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY bucket,billing_reason`,
-				).bind(start, end),
-				c.env.DB.prepare(
-					`SELECT billing_reason,COUNT(DISTINCT customer_key) AS count FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY billing_reason`,
-				).bind(start, end),
-				c.env.DB.prepare("SELECT completed_at FROM billing_history_sync WHERE id=1"),
-				modelCostQuery,
-				c.env.DB.prepare("SELECT MIN(created_at) AS first_recorded_at FROM model_usage_events"),
-			]);
+		const latencyTableMap: Record<ToolKind, string> = {
+			search: "search_logs",
+			browse: "browse_logs",
+			fetch: "fetch_logs",
+		};
+		const latencyStartBound = start.slice(0, 10);
+		const latencyEndBound = new Date(range.end + DAY).toISOString().slice(0, 10);
+		const latencyQueries = TOOL_KINDS.map((tool) => {
+			const table = latencyTableMap[tool];
+			return c.env.DB.prepare(
+				`WITH samples AS (
+					SELECT strftime('${format}', created_at, '+8 hours') AS bucket, response_time_ms AS ms
+					FROM ${table}
+					WHERE created_at >= ? AND created_at < ?
+					  AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
+					  AND outcome IN ('success', 'degraded')
+					  AND response_time_ms IS NOT NULL
+					  AND response_time_ms > 0
+					  ${query.channel ? "AND channel = ?" : ""}
+				),
+				by_bucket AS (
+					SELECT bucket, ms,
+						ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY ms) AS rn,
+						COUNT(*) OVER (PARTITION BY bucket) AS cnt
+					FROM samples
+				),
+				overall AS (
+					SELECT '__total__' AS bucket, ms,
+						ROW_NUMBER() OVER (ORDER BY ms) AS rn,
+						COUNT(*) OVER () AS cnt
+					FROM samples
+				)
+				SELECT bucket, MAX(cnt) AS samples, ROUND(AVG(ms)) AS avg_ms, MAX(ms) AS max_ms,
+					MAX(CASE WHEN rn = CAST((cnt + 1) / 2 AS INTEGER) THEN ms END) AS p50_ms,
+					MAX(CASE WHEN rn = MIN(cnt, MAX(1, CAST((cnt * 95 + 99) / 100 AS INTEGER))) THEN ms END) AS p95_ms
+				FROM by_bucket GROUP BY bucket
+				UNION ALL
+				SELECT bucket, MAX(cnt) AS samples, ROUND(AVG(ms)) AS avg_ms, MAX(ms) AS max_ms,
+					MAX(CASE WHEN rn = CAST((cnt + 1) / 2 AS INTEGER) THEN ms END) AS p50_ms,
+					MAX(CASE WHEN rn = MIN(cnt, MAX(1, CAST((cnt * 95 + 99) / 100 AS INTEGER))) THEN ms END) AS p95_ms
+				FROM overall GROUP BY bucket`,
+			).bind(
+				latencyStartBound,
+				latencyEndBound,
+				start,
+				end,
+				...(query.channel ? [query.channel] : []),
+			);
+		});
+		const [
+			receipts,
+			billingPeople,
+			billingTotals,
+			billingSync,
+			modelRows,
+			modelCoverage,
+			...latencyResults
+		] = await c.env.DB.batch<Record<string, unknown>>([
+			c.env.DB.prepare(
+				`SELECT strftime('${format}',paid_at,'+8 hours') AS bucket, currency, SUM(amount_paid) AS amount FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY bucket,currency`,
+			).bind(start, end),
+			c.env.DB.prepare(
+				`SELECT strftime('${format}',paid_at,'+8 hours') AS bucket, billing_reason, COUNT(DISTINCT customer_key) AS count FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY bucket,billing_reason`,
+			).bind(start, end),
+			c.env.DB.prepare(
+				`SELECT billing_reason,COUNT(DISTINCT customer_key) AS count FROM subscription_receipts WHERE paid_at >= ? AND paid_at < ? GROUP BY billing_reason`,
+			).bind(start, end),
+			c.env.DB.prepare("SELECT completed_at FROM billing_history_sync WHERE id=1"),
+			modelCostQuery,
+			c.env.DB.prepare("SELECT MIN(created_at) AS first_recorded_at FROM model_usage_events"),
+			...latencyQueries,
+		]);
+		const timelineDates = metrics.searches.points.map(({ date }) => date);
+		const latency = Object.fromEntries(
+			TOOL_KINDS.map((tool, index) => [
+				tool,
+				summarizeToolLatency(latencyResults[index]?.results ?? [], timelineDates, pointBucket),
+			]),
+		) as AdminToolLatency;
 		const modelCosts = summarizeModelCosts(
 			modelRows.results,
 			modelCoverage.results[0]?.first_recorded_at,
-			metrics.searches.points.map(({ date }) => date),
+			timelineDates,
 			pointBucket,
 			Number(c.env.MODEL_COST_CNY_PER_USD),
 		);
@@ -500,6 +588,7 @@ app.openapi(statsRoute, async (c) => {
 			generated_at: new Date(now).toISOString(),
 			metrics,
 			channels,
+			latency,
 			subscriptions,
 		};
 		return c.json({ success: true, data }, 200);
@@ -575,6 +664,44 @@ function summarizeModelCosts(
 		exchange_rate: Number.isFinite(exchangeRate) && exchangeRate > 0 ? exchangeRate : null,
 		categories,
 		currencies,
+	};
+}
+
+function nullableLatency(value: unknown): number | null {
+	if (value === null || value === undefined) return null;
+	const parsed = Number(value);
+	return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+}
+
+function summarizeToolLatency(
+	rows: Record<string, unknown>[],
+	dates: string[],
+	pointBucket: (date: string) => string,
+): AdminToolLatencySeries {
+	let overall: Record<string, unknown> | undefined;
+	const byBucket = new Map<string, Record<string, unknown>>();
+	for (const row of rows) {
+		const key = String(row.bucket);
+		if (key === "__total__") overall = row;
+		else byBucket.set(key, row);
+	}
+	return {
+		samples: Number(overall?.samples) || 0,
+		p50_ms: nullableLatency(overall?.p50_ms),
+		p95_ms: nullableLatency(overall?.p95_ms),
+		avg_ms: nullableLatency(overall?.avg_ms),
+		max_ms: nullableLatency(overall?.max_ms),
+		points: dates.map((date) => {
+			const row = byBucket.get(pointBucket(date));
+			return {
+				date,
+				samples: Number(row?.samples) || 0,
+				p50_ms: nullableLatency(row?.p50_ms),
+				p95_ms: nullableLatency(row?.p95_ms),
+				avg_ms: nullableLatency(row?.avg_ms),
+				max_ms: nullableLatency(row?.max_ms),
+			};
+		}),
 	};
 }
 

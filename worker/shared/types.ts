@@ -1,6 +1,7 @@
 export interface Env {
 	// Cloudflare Bindings
 	DB: D1Database;
+	HYPERDRIVE?: Hyperdrive;
 	ASSETS: Fetcher;
 	AI?: Ai;
 

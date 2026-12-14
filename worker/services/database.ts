@@ -22,6 +22,18 @@ export class DatabaseService {
 	}
 
 	private createClient(): ReturnType<typeof postgres> {
+		if (this.config.HYPERDRIVE_CONNECTION_STRING) {
+			return postgres(this.config.HYPERDRIVE_CONNECTION_STRING, {
+				max: 2,
+				idle_timeout: 30,
+				connect_timeout: 5,
+				prepare: false,
+				fetch_types: false,
+				transform: {
+					undefined: null,
+				},
+			});
+		}
 		return postgres({
 			host: this.config.RAG_DB_HOST,
 			port: this.config.RAG_DB_PORT,
@@ -34,6 +46,7 @@ export class DatabaseService {
 			connect_timeout: 5,
 			max_lifetime: 60 * 30,
 			prepare: false,
+			fetch_types: false,
 			connection: {
 				application_name: "apple-rag-mcp",
 				statement_timeout: 15_000,
@@ -240,12 +253,8 @@ export class DatabaseService {
 	}
 
 	async browse(input: BrowseInput, signal: AbortSignal) {
-		return this.withReconnect((sql) =>
-			sql.begin("isolation level repeatable read read only", async (tx) => {
-				await tx`SET LOCAL statement_timeout='5s'`;
-				return browseCatalog(
-					{
-						pages: async (urls, offset, limit) => tx<CatalogPage[]>`
+		const createReader = (tx: postgres.Sql) => ({
+			pages: async (urls: string[], offset: number, limit: number) => tx<CatalogPage[]>`
  SELECT n.url, n.readable, n.child_count AS count, n.digest, n.directory,
    COALESCE((
      SELECT jsonb_agg(jsonb_build_object('url', t.url, 'count', t.child_count, 'readable', t.readable) ORDER BY s.ord)
@@ -254,28 +263,35 @@ export class DatabaseService {
    ), '[]'::jsonb) AS members
  FROM catalog_nodes n WHERE n.url = ANY(${urls}::text[])
  `,
-						sections: async (url, fragment) => tx<{ url: string; total: number }[]>`
+			sections: async (url: string, fragment: string) => tx<{ url: string; total: number }[]>`
  SELECT s.url, count(*) OVER()::integer AS total FROM catalog_nodes n
  CROSS JOIN LATERAL unnest(n.members) WITH ORDINALITY s(url,ord)
  WHERE n.url = ${url} AND strpos(s.url, '#') > 0
    AND strpos(lower(split_part(s.url, '#', 2)), lower(${encodeURIComponent(fragment)})) > 0
  ORDER BY ord LIMIT 10
  `,
-						alias: async (url) => {
-							const [alias] = await tx<{ canonical_url: string }[]>`
+			alias: async (url: string) => {
+				const [alias] = await tx<{ canonical_url: string }[]>`
  SELECT a.canonical_url FROM (
    SELECT canonical_url,0 priority FROM resolved_doc_redirects WHERE url=${url}
    UNION ALL
    SELECT canonical_url,1 priority FROM web_page_aliases WHERE url=${url} AND expires_at>now()
  ) a JOIN catalog_nodes n ON n.url=a.canonical_url ORDER BY priority LIMIT 1`;
-							return alias?.canonical_url ?? null;
-						},
-					},
-					input,
-					signal,
-				);
-			}),
-		);
+				return alias?.canonical_url ?? null;
+			},
+		});
+
+		return this.withReconnect((sql) => {
+			// Single-level lookups do not need a multi-query REPEATABLE READ snapshot transaction,
+			// avoiding 3 extra network round trips (BEGIN + SET LOCAL + COMMIT).
+			if (input.depth <= 1) {
+				return browseCatalog(createReader(sql), input, signal);
+			}
+			return sql.begin("isolation level repeatable read read only", async (tx) => {
+				await tx`SET LOCAL statement_timeout='5s'`;
+				return browseCatalog(createReader(tx as unknown as postgres.Sql), input, signal);
+			});
+		});
 	}
 	async close(): Promise<void> {
 		await this.sql.end({ timeout: 0 }).catch(() => {});

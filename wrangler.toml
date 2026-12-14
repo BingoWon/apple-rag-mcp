@@ -30,6 +30,10 @@ database_name = "apple-rag-db"
 database_id = "d8e71dd7-2ceb-42f7-8f57-ea732d00c768"
 migrations_dir = "migrations"
 
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "4bff380f4d9547de841222f3a7888086"
+
 [observability]
 enabled = true
 head_sampling_rate = 1

@@ -40,5 +40,6 @@ function createAppConfig(env: Env): AppConfig {
 		RAG_DB_USER: env.RAG_DB_USER,
 		RAG_DB_PASSWORD: env.RAG_DB_PASSWORD,
 		RAG_DB_SSLMODE: env.RAG_DB_SSLMODE,
+		HYPERDRIVE_CONNECTION_STRING: env.HYPERDRIVE?.connectionString,
 	};
 }

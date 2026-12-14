@@ -1,3 +1,4 @@
+import type { ToolKind } from "./tool-activity.js";
 import type { ToolChannel } from "./tool-channels.js";
 import type { ToolOutcome } from "./tool-outcomes.js";
 
@@ -66,10 +67,31 @@ export interface AdminModelCosts {
 	>;
 }
 
+export interface AdminToolLatencyPoint {
+	date: string;
+	samples: number;
+	p50_ms: number | null;
+	p95_ms: number | null;
+	avg_ms: number | null;
+	max_ms: number | null;
+}
+
+export interface AdminToolLatencySeries {
+	samples: number;
+	p50_ms: number | null;
+	p95_ms: number | null;
+	avg_ms: number | null;
+	max_ms: number | null;
+	points: AdminToolLatencyPoint[];
+}
+
+export type AdminToolLatency = Record<ToolKind, AdminToolLatencySeries>;
+
 export interface AdminDashboardStats {
 	billing: AdminBillingStats;
 	model_costs: AdminModelCosts;
 	channels: Record<ToolChannel, AdminMetricStats>;
+	latency: AdminToolLatency;
 	start: string;
 	end: string;
 	timezone: string;

@@ -113,6 +113,7 @@ export interface AppConfig {
 	RAG_DB_USER: string;
 	RAG_DB_PASSWORD: string;
 	RAG_DB_SSLMODE: string;
+	HYPERDRIVE_CONNECTION_STRING?: string;
 }
 
 export interface RateLimitResult {

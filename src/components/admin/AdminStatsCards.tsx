@@ -20,6 +20,7 @@ import { TrendChart } from "../charts/TrendChart";
 import { AdminBilling } from "./AdminBilling";
 import { AdminModelCosts } from "./AdminModelCosts";
 import { ToolActivityCard } from "./ToolActivityCard";
+import { ToolLatencyCard } from "./ToolLatencyCard";
 
 const METRICS = [
 	{ key: "users", title: "admin.users", href: "/admin/users", icon: IconUsers, color: "#60a5fa" },
@@ -367,6 +368,7 @@ export function AdminStatsCards({
 					onChannelChange={onChannelChange}
 				/>
 				<ToolActivityCard stats={stats} loading={loading} detailQuery={detailQuery} />
+				<ToolLatencyCard stats={stats} loading={loading} detailQuery={detailQuery} />
 			</section>
 			<AdminModelCosts stats={stats} channel={query.channel} loading={loading} />
 			<AdminBilling stats={stats} loading={loading} />

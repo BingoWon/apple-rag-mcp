@@ -12,6 +12,17 @@ const profiles = {
 // collection own their pools, transactions and connection recovery separately.
 export function openReportDatabase(env: Env, role: keyof typeof profiles) {
 	const { connect, statement } = profiles[role];
+	if (env.HYPERDRIVE && role !== "digest") {
+		return postgres(env.HYPERDRIVE.connectionString, {
+			max: 1,
+			idle_timeout: 10,
+			connect_timeout: connect,
+			prepare: false,
+			fetch_types: false,
+			transform: { undefined: null },
+			onnotice: () => {},
+		});
+	}
 	return postgres({
 		host: env.RAG_DB_HOST,
 		port: Number.parseInt(env.RAG_DB_PORT || "5432", 10),
@@ -23,6 +34,7 @@ export function openReportDatabase(env: Env, role: keyof typeof profiles) {
 		idle_timeout: 10,
 		connect_timeout: connect,
 		prepare: false,
+		fetch_types: false,
 		connection: { application_name: "apple-rag-" + role, statement_timeout: statement },
 		transform: { undefined: null },
 		onnotice: () => {},
