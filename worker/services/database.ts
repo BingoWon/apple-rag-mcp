@@ -261,7 +261,7 @@ export class DatabaseService {
      FROM unnest(n.members[${offset + 1}:${offset + limit}]) WITH ORDINALITY s(url, ord)
      JOIN catalog_nodes t ON t.url = s.url
    ), '[]'::jsonb) AS members
- FROM catalog_nodes n WHERE n.url = ANY(${urls}::text[])
+ FROM catalog_nodes n WHERE n.url = ANY(ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(urls)}::jsonb)))
  `,
 			sections: async (url: string, fragment: string) => tx<{ url: string; total: number }[]>`
  SELECT s.url, count(*) OVER()::integer AS total FROM catalog_nodes n

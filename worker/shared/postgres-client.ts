@@ -18,7 +18,6 @@ export function openReportDatabase(env: Env, role: keyof typeof profiles) {
 			idle_timeout: 10,
 			connect_timeout: connect,
 			prepare: false,
-			fetch_types: false,
 			transform: { undefined: null },
 			onnotice: () => {},
 		});
@@ -34,7 +33,6 @@ export function openReportDatabase(env: Env, role: keyof typeof profiles) {
 		idle_timeout: 10,
 		connect_timeout: connect,
 		prepare: false,
-		fetch_types: false,
 		connection: { application_name: "apple-rag-" + role, statement_timeout: statement },
 		transform: { undefined: null },
 		onnotice: () => {},
