@@ -44,7 +44,7 @@ const PROVIDERS = [
 ] as const;
 type Provider = (typeof PROVIDERS)[number];
 interface EmbeddingResponse {
-	data?: { embedding?: number[] }[];
+	data?: { embedding?: number[] | string }[];
 	usage?: { prompt_tokens?: number };
 }
 
@@ -73,13 +73,42 @@ export function resetEmbeddingProviderHealth(): void {
 	providerCooldownUntil.clear();
 }
 
-export function normalizedVector(vector: unknown) {
-	if (!Array.isArray(vector) || vector.length !== DIMENSIONS || !vector.every(Number.isFinite)) {
-		throw new ModelRequestError("Invalid embedding vector", true);
+function decodeEmbeddingValues(raw: unknown): number[] {
+	if (Array.isArray(raw)) {
+		if (raw.length !== DIMENSIONS || !raw.every(Number.isFinite)) {
+			throw new ModelRequestError("Invalid embedding vector", true);
+		}
+		return raw as number[];
 	}
-	const norm = Math.hypot(...vector);
+	if (typeof raw === "string") {
+		let binary: string;
+		try {
+			binary = atob(raw);
+		} catch {
+			throw new ModelRequestError("Invalid base64 embedding vector", true);
+		}
+		if (binary.length !== DIMENSIONS * Float32Array.BYTES_PER_ELEMENT) {
+			throw new ModelRequestError("Invalid embedding vector", true);
+		}
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+		const view = new DataView(bytes.buffer);
+		const values = new Array<number>(DIMENSIONS);
+		for (let i = 0; i < DIMENSIONS; i++) {
+			const value = view.getFloat32(i * 4, true);
+			if (!Number.isFinite(value)) throw new ModelRequestError("Invalid embedding vector", true);
+			values[i] = value;
+		}
+		return values;
+	}
+	throw new ModelRequestError("Invalid embedding vector", true);
+}
+
+export function normalizedVector(vector: unknown) {
+	const values = decodeEmbeddingValues(vector);
+	const norm = Math.hypot(...values);
 	if (!norm || !Number.isFinite(norm)) throw new ModelRequestError("Invalid embedding norm", true);
-	return vector.map((value) => value / norm);
+	return values.map((value) => value / norm);
 }
 
 function failureOutcome(error: unknown, timeout: AbortSignal, caller?: AbortSignal) {
@@ -152,7 +181,7 @@ export class EmbeddingService {
 				{
 					model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
 					input,
-					encoding_format: "float",
+					encoding_format: "base64",
 					...(provider.name === "SiliconFlow" ? { dimensions: DIMENSIONS } : {}),
 				},
 				requestSignal,

@@ -298,8 +298,12 @@ export class DatabaseService {
 				return browseCatalog(createReader(sql), input, signal);
 			}
 			return sql.begin("isolation level repeatable read read only", async (tx) => {
-				await tx`SET LOCAL statement_timeout='5s'`;
-				return browseCatalog(createReader(tx as unknown as postgres.Sql), input, signal);
+				// Pipeline SET LOCAL with the first catalog query on the same connection to save 1 RTT.
+				const [, listing] = await Promise.all([
+					tx`SET LOCAL statement_timeout='5s'`,
+					browseCatalog(createReader(tx as unknown as postgres.Sql), input, signal),
+				]);
+				return listing;
 			});
 		});
 	}
