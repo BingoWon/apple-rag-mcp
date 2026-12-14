@@ -28,6 +28,7 @@ export class DatabaseService {
 				idle_timeout: 30,
 				connect_timeout: 5,
 				prepare: false,
+				fetch_types: false,
 				transform: {
 					undefined: null,
 				},
@@ -45,6 +46,7 @@ export class DatabaseService {
 			connect_timeout: 5,
 			max_lifetime: 60 * 30,
 			prepare: false,
+			fetch_types: false,
 			connection: {
 				application_name: "apple-rag-mcp",
 				statement_timeout: 15_000,
@@ -252,15 +254,22 @@ export class DatabaseService {
 
 	async browse(input: BrowseInput, signal: AbortSignal) {
 		const createReader = (tx: postgres.Sql) => ({
-			pages: async (urls: string[], offset: number, limit: number) => tx<CatalogPage[]>`
+			pages: async (urls: string[], offset: number, limit: number) => {
+				if (urls.length === 0) return [];
+				const filter =
+					urls.length === 1
+						? tx`n.url = ${urls[0]}`
+						: tx`n.url = ANY(ARRAY(SELECT jsonb_array_elements_text(${tx.json(urls)})))`;
+				return tx<CatalogPage[]>`
  SELECT n.url, n.readable, n.child_count AS count, n.digest, n.directory,
    COALESCE((
      SELECT jsonb_agg(jsonb_build_object('url', t.url, 'count', t.child_count, 'readable', t.readable) ORDER BY s.ord)
      FROM unnest(n.members[${offset + 1}:${offset + limit}]) WITH ORDINALITY s(url, ord)
      JOIN catalog_nodes t ON t.url = s.url
    ), '[]'::jsonb) AS members
- FROM catalog_nodes n WHERE n.url = ANY(${urls}::text[])
- `,
+ FROM catalog_nodes n WHERE ${filter}
+ `;
+			},
 			sections: async (url: string, fragment: string) => tx<{ url: string; total: number }[]>`
  SELECT s.url, count(*) OVER()::integer AS total FROM catalog_nodes n
  CROSS JOIN LATERAL unnest(n.members) WITH ORDINALITY s(url,ord)

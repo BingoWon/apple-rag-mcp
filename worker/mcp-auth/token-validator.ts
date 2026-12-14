@@ -1,3 +1,4 @@
+import { effectivePlanType } from "../api/utils/subscription.js";
 import { backgroundD1Write, type WaitUntilContext, withD1Timeout } from "../services/d1-utils.js";
 import { MCP_TOKEN_FORMAT, type UserTokenData } from "../services/types.js";
 
@@ -32,8 +33,11 @@ export class TokenValidator {
 	private async queryUserByToken(token: string): Promise<UserTokenData | null> {
 		const result = await this.d1
 			.prepare(
-				`SELECT u.id as user_id, u.email, u.name, t.id as credential_id
-         FROM mcp_tokens t JOIN users u ON t.user_id = u.id
+				`SELECT u.id as user_id, u.email, u.name, t.id as credential_id,
+                us.plan_type, us.status as sub_status, us.payment_type, us.current_period_end
+         FROM mcp_tokens t
+         JOIN users u ON t.user_id = u.id
+         LEFT JOIN user_subscriptions us ON us.user_id = u.id
          WHERE t.mcp_token = ?`,
 			)
 			.bind(token)
@@ -47,6 +51,12 @@ export class TokenValidator {
 			email: (row.email as string) || "unknown",
 			name: (row.name as string) || "unknown",
 			credentialId: row.credential_id as string,
+			planType: effectivePlanType({
+				plan_type: row.plan_type,
+				status: row.sub_status,
+				payment_type: row.payment_type,
+				current_period_end: row.current_period_end,
+			}),
 		};
 	}
 

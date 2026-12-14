@@ -2,9 +2,12 @@ import { z } from "zod";
 import type { ToolOutcome } from "../../shared/tool-outcomes.js";
 import { AppleAPIClient } from "../collector/AppleAPIClient.js";
 import { ContentProcessor } from "../collector/ContentProcessor.js";
-import type { DatabaseService } from "../services/types.js";
+import type { WaitUntilContext } from "../services/d1-utils.js";
+import type { DatabaseService, PageResult } from "../services/types.js";
+import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
 import { logger } from "../shared/logger.js";
 import { readText } from "../shared/read-text.js";
+import type { RequestTiming } from "../shared/timing.js";
 import type { Env } from "../shared/types.js";
 import { isDocCPage } from "../shared/url-utils.js";
 import {
@@ -59,13 +62,16 @@ const firecrawlSchema = z.object({
 	}),
 });
 
+const INDEXED_PAGE_CACHE_TTL_SECONDS = 600;
+
 export class PageReader {
 	constructor(
 		private readonly database: DatabaseService,
 		private readonly env: Pick<Env, "FIRECRAWL_API_KEY" | "FIRECRAWL_DAILY_LIMIT">,
+		private readonly ctx?: WaitUntilContext,
 	) {}
 
-	async getPage(input: string, signal: AbortSignal): Promise<ReadPage> {
+	async getPage(input: string, signal: AbortSignal, timing?: RequestTiming): Promise<ReadPage> {
 		let url: string;
 		try {
 			url = publicUrl(input);
@@ -78,7 +84,7 @@ export class PageReader {
 			);
 		}
 		signal.throwIfAborted();
-		const stored = await this.indexed(url);
+		const stored = await this.indexed(url, timing);
 		signal.throwIfAborted();
 		if (stored?.content?.trim())
 			return {
@@ -150,11 +156,38 @@ export class PageReader {
 		return { ...page, pageId: null, cacheHit: false };
 	}
 
-	private indexed(url: string) {
-		return this.database.getPageByUrl(url).catch(() => {
+	private pageCacheKey(url: string): string {
+		const trimmed = url.replace(/\/$/, "");
+		try {
+			return !trimmed.includes("?") && isDocCPage(new URL(trimmed))
+				? trimmed.toLowerCase()
+				: trimmed;
+		} catch {
+			return trimmed;
+		}
+	}
+
+	private async indexed(url: string, timing?: RequestTiming) {
+		const cacheKey = this.pageCacheKey(url);
+		const cacheStart = Date.now();
+		const cached = await readEdgeJson<PageResult>("page-v1", cacheKey);
+		if (cached?.content?.trim()) {
+			timing?.add("cache", Date.now() - cacheStart, "page");
+			return cached;
+		}
+		const dbStart = Date.now();
+		try {
+			const stored = await this.database.getPageByUrl(url);
+			timing?.add("db", Date.now() - dbStart);
+			if (stored?.content?.trim()) {
+				writeEdgeJson("page-v1", cacheKey, stored, INDEXED_PAGE_CACHE_TTL_SECONDS, this.ctx);
+			}
+			return stored;
+		} catch {
+			timing?.add("db", Date.now() - dbStart, "err");
 			logger.warn("Page index unavailable; trying live retrieval.");
 			return undefined;
-		});
+		}
 	}
 
 	private async cache(requestedUrl: string, page: StoredWebPage): Promise<void> {

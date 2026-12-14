@@ -19,10 +19,11 @@ export async function createServices(
 
 		return {
 			rag,
-			pages: new PageReader(rag.database, env),
+			pages: new PageReader(rag.database, env, ctx),
 			database: rag.database,
 			rateLimit,
 			logger,
+			ctx,
 		};
 	} catch (error) {
 		await logger.error(

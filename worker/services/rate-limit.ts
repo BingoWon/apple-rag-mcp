@@ -9,9 +9,9 @@ export class RateLimitService {
 	constructor(private d1: D1Database) {}
 
 	private async plan(auth: AuthContext): Promise<string> {
-		return auth.isAuthenticated && auth.userId
-			? withD1Timeout(() => getUserPlanType(auth.userId!, this.d1), "get_plan_type")
-			: "anonymous";
+		if (!auth.isAuthenticated || !auth.userId) return "anonymous";
+		if (auth.planType) return auth.planType;
+		return withD1Timeout(() => getUserPlanType(auth.userId!, this.d1), "get_plan_type");
 	}
 
 	async getStatus(clientIP: string, auth: AuthContext): Promise<RateLimitResult> {

@@ -53,6 +53,11 @@ const ZENMUX = {
 const MICROSOFT_PROVIDER = { ...ZENMUX, model: MICROSOFT_DECISION_MODEL } as const;
 const MICROSOFT_ROUTE = [MICROSOFT_PROVIDER] as const;
 const MICROSOFT_DECISION_COUNTRIES = new Set(["CN", "BY"]);
+
+export function rankingRoute(visitorCountry?: string): "ms" | "jev" {
+	const country = visitorCountry?.toUpperCase();
+	return country !== undefined && MICROSOFT_DECISION_COUNTRIES.has(country) ? "ms" : "jev";
+}
 const JEV_PROVIDERS = [
 	{
 		name: "typesafe",

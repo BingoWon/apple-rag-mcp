@@ -6,6 +6,7 @@ import type {
 	SearchResult,
 } from "../services/types.js";
 import { logger } from "../shared/logger.js";
+import type { RequestTiming } from "../shared/timing.js";
 import type { DatabaseService } from "./database.js";
 import type { RerankerService } from "./reranker.js";
 
@@ -26,7 +27,7 @@ export class SearchEngine {
 	 * Execute hybrid search optimized for Apple Developer Documentation
 	 */
 	async search(query: string, options: SearchOptions = {}): Promise<SearchEngineResult> {
-		const { resultCount = 4, signal } = options;
+		const { resultCount = 4, signal, timing } = options;
 		signal?.throwIfAborted();
 		const candidateCount = resultCount * 4;
 		const degradations: string[] = [];
@@ -35,8 +36,8 @@ export class SearchEngine {
 		};
 
 		const [semanticOutcome, keywordOutcome] = await Promise.allSettled([
-			this.getSemanticCandidates(query, candidateCount, signal, onFallback),
-			this.getKeywordCandidates(query, candidateCount),
+			this.getSemanticCandidates(query, candidateCount, signal, onFallback, timing),
+			this.getKeywordCandidates(query, candidateCount, timing),
 		]);
 		signal?.throwIfAborted();
 
@@ -68,6 +69,7 @@ export class SearchEngine {
 		let order: number[];
 
 		try {
+			const rerankStart = Date.now();
 			const rankedDocuments = await this.reranker.rerank(
 				query,
 				processedResults.map(({ content, title, url }) => ({ content, title, url })),
@@ -75,6 +77,7 @@ export class SearchEngine {
 				signal,
 				onFallback,
 			);
+			timing?.add("rerank", Date.now() - rerankStart);
 			signal?.throwIfAborted();
 
 			order = rankedDocuments.map((doc) => doc.originalIndex);
@@ -105,12 +108,21 @@ export class SearchEngine {
 		resultCount: number,
 		signal?: AbortSignal,
 		onFallback?: (reason: string) => void,
+		timing?: RequestTiming,
 	): Promise<SearchResult[]> {
 		const startTime = Date.now();
 
+		const embedStart = Date.now();
 		const queryEmbedding = await this.embedding.createEmbedding(query, signal, onFallback);
+		const providerDesc =
+			"lastProvider" in this.embedding && typeof this.embedding.lastProvider === "string"
+				? this.embedding.lastProvider
+				: undefined;
+		timing?.add("embed", Date.now() - embedStart, providerDesc);
 		signal?.throwIfAborted();
+		const vecStart = Date.now();
 		const results = await this.database.semanticSearch(queryEmbedding, { resultCount });
+		timing?.add("vec", Date.now() - vecStart);
 
 		logger.info(
 			`Semantic search completed (${((Date.now() - startTime) / 1000).toFixed(1)}s): ${results.length} results`,
@@ -122,10 +134,15 @@ export class SearchEngine {
 	/**
 	 * Retrieve keyword search candidates
 	 */
-	private async getKeywordCandidates(query: string, resultCount: number): Promise<SearchResult[]> {
+	private async getKeywordCandidates(
+		query: string,
+		resultCount: number,
+		timing?: RequestTiming,
+	): Promise<SearchResult[]> {
 		const startTime = Date.now();
 
 		const results = await this.database.keywordSearch(query, { resultCount });
+		timing?.add("kw", Date.now() - startTime);
 
 		logger.info(
 			`Keyword search completed (${((Date.now() - startTime) / 1000).toFixed(1)}s): ${results.length} results`,

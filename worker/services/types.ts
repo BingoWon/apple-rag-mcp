@@ -1,6 +1,8 @@
 import type { BrowseData, BrowseInput } from "../../shared/browse.js";
+import type { WaitUntilContext } from "../services/d1-utils.js";
 import type { PageReader, StoredWebPage } from "../services/page-reader.js";
 import type { ToolCallLogger } from "../services/tool-call-logger.js";
+import type { RequestTiming } from "../shared/timing.js";
 
 export interface SearchTrace {
 	requestId: string;
@@ -15,6 +17,7 @@ export interface RAGQuery {
 	query: string;
 	result_count?: number;
 	signal?: AbortSignal;
+	timing?: RequestTiming;
 }
 
 export interface AdditionalUrl {
@@ -50,6 +53,7 @@ export interface Services {
 	database: DatabaseService;
 	logger: ToolCallLogger;
 	rateLimit: RateLimitService;
+	ctx?: WaitUntilContext;
 }
 
 export interface RAGService {
@@ -62,6 +66,7 @@ export interface AuthContext {
 	email?: string;
 	credentialId?: string;
 	sessionId?: string;
+	planType?: string;
 	authMethod?: "anonymous" | "token" | "ip" | "oauth" | "api_key";
 }
 
@@ -70,6 +75,7 @@ export interface UserTokenData {
 	email: string;
 	name: string;
 	credentialId?: string;
+	planType?: string;
 }
 
 export const MCP_TOKEN_FORMAT = /^at_[a-f0-9]{32}$/;
@@ -97,6 +103,7 @@ export interface EmbeddingService {
 export interface SearchOptions {
 	resultCount?: number;
 	signal?: AbortSignal;
+	timing?: RequestTiming;
 }
 
 export interface PageResult {

@@ -1,13 +1,28 @@
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import { createModelAlertReporter } from "../services/model-alerts.js";
-import type { AppConfig, RAGQuery, RAGResult, SearchTrace } from "../services/types.js";
+import type {
+	AdditionalUrl,
+	AppConfig,
+	RAGQuery,
+	RAGResult,
+	SearchResult,
+	SearchTrace,
+} from "../services/types.js";
+import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
 import { logger } from "../shared/logger.js";
 import type { Env } from "../shared/types.js";
 import { DatabaseService } from "./database.js";
 import { EmbeddingService } from "./embedding.js";
 import { createModelUsageRecorder, type EmbeddingAttempt } from "./model-usage.js";
-import { RerankerService } from "./reranker.js";
+import { RerankerService, rankingRoute } from "./reranker.js";
 import { SearchEngine } from "./search-engine.js";
+
+const SEARCH_CACHE_TTL_SECONDS = 180;
+
+interface CachedSearchPayload {
+	results: SearchResult[];
+	additionalUrls: AdditionalUrl[];
+}
 
 export class RAGService {
 	readonly database: DatabaseService;
@@ -39,6 +54,27 @@ export class RAGService {
 
 		const resultCount = Math.min(Math.max(result_count, 1), 10);
 		const trace = request.trace ?? { requestId: crypto.randomUUID() };
+		const cacheKey = JSON.stringify([
+			rankingRoute(trace.country),
+			resultCount,
+			trimmedQuery.toLowerCase(),
+		]);
+		const cacheStart = Date.now();
+		const cached = await readEdgeJson<CachedSearchPayload>("search-v1", cacheKey);
+		signal?.throwIfAborted();
+		if (cached && Array.isArray(cached.results) && cached.results.length > 0) {
+			request.timing?.add("cache", Date.now() - cacheStart, "search");
+			return {
+				success: true,
+				degradations: [],
+				query: trimmedQuery,
+				results: cached.results,
+				additionalUrls: cached.additionalUrls ?? [],
+				count: cached.results.length,
+				processing_time_ms: Date.now() - startTime,
+			};
+		}
+
 		const usage = createModelUsageRecorder(this.env.DB, this.channel, trace.requestId);
 		const attempts: EmbeddingAttempt[] = [];
 		const embedding = new EmbeddingService(
@@ -48,6 +84,7 @@ export class RAGService {
 				usage.record(event, attempt);
 			},
 			trace.requestId,
+			this.ctx,
 		);
 		let ranking: { key: string; message: string } | undefined;
 		const reranker = new RerankerService(
@@ -63,7 +100,7 @@ export class RAGService {
 		try {
 			const search = await new SearchEngine(this.database, embedding, reranker).search(
 				trimmedQuery,
-				{ resultCount, signal },
+				{ resultCount, signal, timing: request.timing },
 			);
 			signal?.throwIfAborted();
 			const { results } = search;
@@ -71,6 +108,15 @@ export class RAGService {
 			logger.info(
 				`RAG query completed (${(elapsed / 1000).toFixed(1)}s) - results: ${results.length}`,
 			);
+			if (search.degradations.length === 0 && results.length > 0) {
+				writeEdgeJson(
+					"search-v1",
+					cacheKey,
+					{ results, additionalUrls: search.additionalUrls },
+					SEARCH_CACHE_TTL_SECONDS,
+					this.ctx,
+				);
+			}
 			result = {
 				success: true,
 				degradations: search.degradations,
@@ -90,6 +136,7 @@ export class RAGService {
 				this.reportOutcome(
 					trace,
 					attempts,
+					embedding.cacheHit,
 					ranking,
 					result,
 					fatalError,
@@ -101,13 +148,15 @@ export class RAGService {
 	private reportOutcome(
 		trace: SearchTrace,
 		attempts: EmbeddingAttempt[],
+		embeddingCacheHit: boolean,
 		ranking: { key: string; message: string } | undefined,
 		result: RAGResult | undefined,
 		fatalError: unknown,
 		elapsedMs: number,
 	) {
 		const embeddingIssue =
-			!attempts.length || attempts.some((attempt) => attempt.outcome !== "success");
+			!embeddingCacheHit &&
+			(!attempts.length || attempts.some((attempt) => attempt.outcome !== "success"));
 		const lostPath = result?.degradations.find((reason) => reason.endsWith("_UNAVAILABLE"));
 		if (!embeddingIssue && !ranking && result && !lostPath) return;
 		let status = "Search completed";

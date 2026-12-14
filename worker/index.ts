@@ -47,7 +47,7 @@ const MCP_ALLOWED_HEADERS = [
 	"Mcp-Session-Id",
 	"Last-Event-ID",
 ];
-const MCP_EXPOSED_HEADERS = ["WWW-Authenticate"];
+const MCP_EXPOSED_HEADERS = ["WWW-Authenticate", "Server-Timing"];
 const WELL_KNOWN_MCP = {
 	name: SERVER_MANIFEST.name,
 	url: SERVER_MANIFEST.endpoints.mcp,

@@ -1,4 +1,4 @@
-import { browseInputSchema, CATALOG_ROOT } from "../../shared/browse.js";
+import { type BrowseData, browseInputSchema, CATALOG_ROOT } from "../../shared/browse.js";
 import {
 	type BrowseOutput,
 	type FetchOutput,
@@ -9,6 +9,8 @@ import {
 } from "../../shared/contracts.js";
 import { cleanQuerySafely } from "../services/query-cleaner.js";
 import { buildRateLimitMessage, extractClientInfo, searchTrace } from "../services/request-info.js";
+import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
+import type { RequestTiming } from "../shared/timing.js";
 import { isAppleUrl } from "../shared/web-url.js";
 import { accountStatus } from "./account.js";
 import { CatalogError } from "./catalog.js";
@@ -19,6 +21,8 @@ import { fetchOutput, searchOutput } from "./tool-results.js";
 import type { AuthContext, RateLimitResult, Services } from "./types.js";
 
 export type Operation = "search" | "fetch" | "browse";
+const BROWSE_CACHE_TTL_SECONDS = 300;
+
 export class ToolService {
 	constructor(private services: Services) {}
 
@@ -29,6 +33,7 @@ export class ToolService {
 		request: Request,
 		channel: "mcp" | "cli",
 		signal?: AbortSignal,
+		timing?: RequestTiming,
 	): Promise<SearchOutput>;
 	execute(
 		name: "fetch",
@@ -37,6 +42,7 @@ export class ToolService {
 		request: Request,
 		channel: "mcp" | "cli",
 		signal?: AbortSignal,
+		timing?: RequestTiming,
 	): Promise<FetchOutput>;
 	execute(
 		name: "browse",
@@ -45,6 +51,7 @@ export class ToolService {
 		request: Request,
 		channel: "mcp" | "cli",
 		signal?: AbortSignal,
+		timing?: RequestTiming,
 	): Promise<BrowseOutput>;
 	execute(
 		name: Operation,
@@ -53,6 +60,7 @@ export class ToolService {
 		request: Request,
 		channel: "mcp" | "cli",
 		signal?: AbortSignal,
+		timing?: RequestTiming,
 	): Promise<SearchOutput | FetchOutput | BrowseOutput>;
 	async execute(
 		name: Operation,
@@ -61,6 +69,7 @@ export class ToolService {
 		request: Request,
 		channel: "mcp" | "cli",
 		signal = request.signal,
+		timing?: RequestTiming,
 	): Promise<SearchOutput | FetchOutput | BrowseOutput> {
 		const parsed = {
 			search: searchInputSchema,
@@ -86,7 +95,9 @@ export class ToolService {
 		let quota: RateLimitResult | undefined;
 		try {
 			signal.throwIfAborted();
+			const quotaStart = Date.now();
 			quota = await this.services.rateLimit.checkLimits(ip, auth, context.requestId);
+			timing?.add("quota", Date.now() - quotaStart);
 			signal.throwIfAborted();
 			if (!quota.allowed) {
 				log({ outcome: "limited", statusCode: 429, reason: "RATE_LIMIT_EXCEEDED" });
@@ -105,8 +116,31 @@ export class ToolService {
 			}
 			let result: SearchOutput | FetchOutput | BrowseOutput;
 			if ("depth" in data) {
-				const listing = await this.services.database.browse(data, signal);
-				signal.throwIfAborted();
+				const browseCacheKey = data.revision
+					? null
+					: JSON.stringify([data.url ?? "", data.depth, data.page, data.limit]);
+				let listing: BrowseData | null = null;
+				if (browseCacheKey) {
+					const cacheStart = Date.now();
+					listing = await readEdgeJson<BrowseData>("browse-v1", browseCacheKey);
+					signal.throwIfAborted();
+					if (listing) timing?.add("cache", Date.now() - cacheStart, "browse");
+				}
+				if (!listing) {
+					const dbStart = Date.now();
+					listing = await this.services.database.browse(data, signal);
+					timing?.add("db", Date.now() - dbStart);
+					signal.throwIfAborted();
+					if (browseCacheKey) {
+						writeEdgeJson(
+							"browse-v1",
+							browseCacheKey,
+							listing,
+							BROWSE_CACHE_TTL_SECONDS,
+							this.services.ctx,
+						);
+					}
+				}
 				result = {
 					...listing,
 					ok: true,
@@ -121,6 +155,7 @@ export class ToolService {
 					trace: searchTrace(request, context.requestId),
 					startedAt: start,
 					signal,
+					timing,
 				});
 				signal.throwIfAborted();
 				result = searchOutput(rag, accountStatus(auth, quota, channel));
@@ -131,7 +166,7 @@ export class ToolService {
 					reason: rag.degradations.join(",") || null,
 				});
 			} else {
-				const page = await this.services.pages.getPage(data.url, signal);
+				const page = await this.services.pages.getPage(data.url, signal, timing);
 				signal.throwIfAborted();
 				result = fetchOutput(data.url, page, accountStatus(auth, quota, channel));
 				log({

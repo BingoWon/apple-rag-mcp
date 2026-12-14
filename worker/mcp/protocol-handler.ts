@@ -15,6 +15,7 @@ import {
 import { MCPAuthenticationError } from "../mcp-auth/auth-middleware.js";
 import type { AuthContext, Services } from "../services/types.js";
 import { logger } from "../shared/logger.js";
+import { RequestTiming } from "../shared/timing.js";
 import { SERVER_NAME, SERVER_TITLE, SERVER_VERSION, TOOLS } from "./constants.js";
 import { loggedToolInput } from "./tool-input.js";
 import { executeMcpTool } from "./tools.js";
@@ -31,6 +32,7 @@ export class MCPProtocolHandler {
 	) {}
 
 	async handleRequest(request: Request): Promise<Response> {
+		const timing = new RequestTiming();
 		let services: Services | undefined;
 		const activeToolCalls = new Set<Promise<CallToolResult>>();
 		let authFailure: Error | undefined;
@@ -42,9 +44,11 @@ export class MCPProtocolHandler {
 		const handler = createMcpHandler(
 			async () => {
 				try {
+					const authStart = Date.now();
 					const authContext = await this.authenticate(request);
+					timing.add("auth", Date.now() - authStart);
 					services = await this.servicesFactory();
-					return this.createServer(services, request, authContext, trackTool);
+					return this.createServer(services, request, authContext, trackTool, timing);
 				} catch (error) {
 					authFailure =
 						error instanceof MCPAuthenticationError
@@ -76,6 +80,7 @@ export class MCPProtocolHandler {
 						status: invalid ? 401 : 503,
 						headers: {
 							"Cache-Control": "no-store",
+							"Server-Timing": timing.toHeader(),
 							...(invalid
 								? { "WWW-Authenticate": 'Bearer realm="apple-rag-mcp", error="invalid_token"' }
 								: {}),
@@ -83,7 +88,13 @@ export class MCPProtocolHandler {
 					},
 				);
 			}
-			return response;
+			const headers = new Headers(response.headers);
+			headers.set("Server-Timing", timing.toHeader());
+			return new Response(response.body, {
+				status: response.status,
+				statusText: response.statusText,
+				headers,
+			});
 		} finally {
 			await handler.close();
 			// Wait for all in-flight tool calls (including legacy batches) to finish cleanup/refunds.
@@ -97,6 +108,7 @@ export class MCPProtocolHandler {
 		request: Request,
 		authContext: AuthContext,
 		trackTool: (promise: Promise<CallToolResult>) => Promise<CallToolResult>,
+		timing: RequestTiming,
 	): McpServer {
 		const server = new McpServer(
 			{
@@ -130,7 +142,7 @@ export class MCPProtocolHandler {
 			},
 			(args, ctx) =>
 				trackTool(
-					executeMcpTool("search", args, services, authContext, request, ctx.mcpReq.signal),
+					executeMcpTool("search", args, services, authContext, request, ctx.mcpReq.signal, timing),
 				),
 		);
 
@@ -150,7 +162,7 @@ export class MCPProtocolHandler {
 			},
 			(args, ctx) =>
 				trackTool(
-					executeMcpTool("browse", args, services, authContext, request, ctx.mcpReq.signal),
+					executeMcpTool("browse", args, services, authContext, request, ctx.mcpReq.signal, timing),
 				),
 		);
 
@@ -169,7 +181,9 @@ export class MCPProtocolHandler {
 				},
 			},
 			(args, ctx) =>
-				trackTool(executeMcpTool("fetch", args, services, authContext, request, ctx.mcpReq.signal)),
+				trackTool(
+					executeMcpTool("fetch", args, services, authContext, request, ctx.mcpReq.signal, timing),
+				),
 		);
 		return server;
 	}

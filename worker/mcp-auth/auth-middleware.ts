@@ -44,6 +44,7 @@ export class AuthMiddleware {
 					userId: validation.userData?.userId,
 					email: validation.userData?.email,
 					credentialId: validation.userData?.credentialId,
+					planType: validation.userData?.planType,
 					authMethod: "token",
 				};
 			}
@@ -63,6 +64,7 @@ export class AuthMiddleware {
 				isAuthenticated: true,
 				userId: ipAuthResult.userId,
 				email: ipAuthResult.email,
+				planType: ipAuthResult.planType,
 				authMethod: "ip",
 			};
 		}

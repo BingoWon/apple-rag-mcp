@@ -13,6 +13,7 @@ import { extractClientInfo } from "../services/request-info.js";
 import { ToolCallLogger } from "../services/tool-call-logger.js";
 import { rejectOperation, ToolService } from "../services/tool-service.js";
 import type { AuthContext, Services } from "../services/types.js";
+import { RequestTiming } from "../shared/timing.js";
 import type { Env } from "../shared/types.js";
 import { CLIAuthorization, OAuthError } from "./authorization.js";
 
@@ -150,11 +151,14 @@ export function createCLIRoutes(
 	for (const operation of TOOL_KINDS)
 		app.post(`/v1/${operation}`, (c) => {
 			const response = (async () => {
+				const timing = new RequestTiming();
 				let identity: AuthContext = { isAuthenticated: false };
 				let input: unknown;
 				const logger = new ToolCallLogger(c.env.DB, c.executionCtx, c.env.JWT_SECRET);
 				try {
+					const authStart = Date.now();
 					identity = await auth(c.env, c.req.raw).authenticate(c.req.raw);
+					timing.add("auth", Date.now() - authStart);
 				} catch (error) {
 					if (!(error instanceof OAuthError)) throw error;
 					const result = rejectOperation(
@@ -173,6 +177,7 @@ export function createCLIRoutes(
 						headers: {
 							...noStore,
 							"X-Request-ID": result.request_id!,
+							"Server-Timing": timing.toHeader(),
 							"WWW-Authenticate": 'Bearer error="invalid_token"',
 						},
 					});
@@ -183,16 +188,32 @@ export function createCLIRoutes(
 					const result = rejectOperation(logger, operation, {}, identity, c.req.raw, "cli");
 					return Response.json(result, {
 						status: 400,
-						headers: { ...noStore, "X-Request-ID": result.request_id! },
+						headers: {
+							...noStore,
+							"X-Request-ID": result.request_id!,
+							"Server-Timing": timing.toHeader(),
+						},
 					});
 				}
 				const services = await factory(c.env, c.executionCtx);
 				const tools = new ToolService(services);
 				try {
-					const result = await tools.execute(operation, input, identity, c.req.raw, "cli");
+					const result = await tools.execute(
+						operation,
+						input,
+						identity,
+						c.req.raw,
+						"cli",
+						c.req.raw.signal,
+						timing,
+					);
 					return Response.json(result, {
 						status: result.ok ? 200 : result.error.status,
-						headers: { ...noStore, "X-Request-ID": result.request_id! },
+						headers: {
+							...noStore,
+							"X-Request-ID": result.request_id!,
+							"Server-Timing": timing.toHeader(),
+						},
 					});
 				} finally {
 					await services.database.close();

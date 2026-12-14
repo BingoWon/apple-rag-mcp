@@ -7,6 +7,7 @@ import {
 	type CLICredentials,
 } from "../../shared/contracts.js";
 import { hashString } from "../api/utils/security.js";
+import { effectivePlanType } from "../api/utils/subscription.js";
 import { withD1Timeout } from "../services/d1-utils.js";
 import type { AuthContext } from "../services/types.js";
 
@@ -36,6 +37,10 @@ interface Session {
 	expires_at: number;
 	revoked_at: number | null;
 	email?: string;
+	plan_type?: string | null;
+	sub_status?: string | null;
+	payment_type?: string | null;
+	current_period_end?: string | null;
 }
 export class OAuthError extends Error {
 	constructor(
@@ -441,14 +446,14 @@ export class CLIAuthorization {
 			if (token.startsWith("ar_cli_a_")) {
 				const c = await this.verify(token, "a");
 				session = await this.first<Session>(
-					"SELECT s.*,u.email FROM cli_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.kind='device' AND s.revoked_at IS NULL AND s.expires_at>?",
+					"SELECT s.*,u.email,us.plan_type,us.status AS sub_status,us.payment_type,us.current_period_end FROM cli_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN user_subscriptions us ON us.user_id=s.user_id WHERE s.id=? AND s.user_id=? AND s.kind='device' AND s.revoked_at IS NULL AND s.expires_at>?",
 					c.sessionId,
 					c.userId,
 					Date.now(),
 				);
 			} else if (/^ar_cli_k_[A-Za-z0-9_-]{43}$/.test(token)) {
 				session = await this.first<Session>(
-					"SELECT s.*,u.email FROM cli_sessions s JOIN users u ON u.id=s.user_id WHERE s.access_token_hash=? AND s.kind='api_key' AND s.revoked_at IS NULL AND s.expires_at>?",
+					"SELECT s.*,u.email,us.plan_type,us.status AS sub_status,us.payment_type,us.current_period_end FROM cli_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN user_subscriptions us ON us.user_id=s.user_id WHERE s.access_token_hash=? AND s.kind='api_key' AND s.revoked_at IS NULL AND s.expires_at>?",
 					await hashString(token),
 					Date.now(),
 				);
@@ -466,6 +471,12 @@ export class CLIAuthorization {
 			email: session.email,
 			credentialId: session.id,
 			sessionId: session.kind === "device" ? session.id : undefined,
+			planType: effectivePlanType({
+				plan_type: session.plan_type,
+				status: session.sub_status,
+				payment_type: session.payment_type,
+				current_period_end: session.current_period_end,
+			}),
 			authMethod: session.kind === "device" ? "oauth" : "api_key",
 		};
 	}

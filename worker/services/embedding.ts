@@ -1,4 +1,6 @@
+import { readEdgeVector, writeEdgeVector } from "../shared/edge-cache.js";
 import type { Env } from "../shared/types.js";
+import type { WaitUntilContext } from "./d1-utils.js";
 import {
 	DEEPINFRA_CONFIG,
 	ModelRequestError,
@@ -15,6 +17,8 @@ const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PERMANENT_ERROR_COOLDOWN_MS = 5 * 60_000;
 const TOTAL_TIMEOUT_MS = 16_000;
 const FINAL_ATTEMPT_RESERVE_MS = 3_000;
+const DEFAULT_HEDGE_DELAY_MS = 550;
+const EMBEDDING_CACHE_TTL_SECONDS = 86_400;
 
 export function embeddingUsage(
 	inputTokens: unknown,
@@ -43,6 +47,16 @@ interface EmbeddingResponse {
 	data?: { embedding?: number[] }[];
 	usage?: { prompt_tokens?: number };
 }
+
+type AttemptOutcome =
+	| { ok: true; vector: number[]; usage: ModelUsageEvent; event: EmbeddingAttempt }
+	| {
+			ok: false;
+			error: unknown;
+			superseded: boolean;
+			usage: ModelUsageEvent;
+			event: EmbeddingAttempt;
+	  };
 
 // A request-specific rejection must not disable the provider for unrelated searches.
 function cooldownUntil(error: ModelRequestError, now: number) {
@@ -88,23 +102,129 @@ function compactErrorDetail(error: unknown, responseIds: string): string | undef
 }
 
 export class EmbeddingService {
+	cacheHit = false;
+	lastProvider?: string;
+
 	constructor(
 		private readonly env: Pick<Env, Provider["key"]>,
 		private readonly recordAttempt: (usage: ModelUsageEvent, attempt: EmbeddingAttempt) => void,
 		private readonly requestId?: string,
+		private readonly ctx?: WaitUntilContext,
+		private readonly hedgeDelayMs = DEFAULT_HEDGE_DELAY_MS,
 	) {}
+
+	private emitAttempt(usage: ModelUsageEvent, event: EmbeddingAttempt): void {
+		const log = { message: "embedding_attempt", request_id: this.requestId, ...event };
+		if (event.outcome === "success") console.log(log);
+		else console.warn(log);
+		this.recordAttempt(usage, event);
+	}
+
+	private async runAttempt(
+		provider: Provider,
+		apiKey: string,
+		input: string,
+		timeoutMs: number,
+		attemptNo: number,
+		budget: AbortSignal,
+		caller: AbortSignal | undefined,
+		rejected: Set<Provider>,
+		supersededSignal?: AbortSignal,
+	): Promise<AttemptOutcome> {
+		const timeoutSignal = modelTimeout(timeoutMs, budget);
+		const requestSignal = supersededSignal
+			? AbortSignal.any([timeoutSignal, supersededSignal])
+			: timeoutSignal;
+		const started = Date.now();
+		const event: EmbeddingAttempt = {
+			outcome: "success",
+			elapsed_ms: 0,
+			provider: provider.name,
+			attempt: attemptNo,
+			timeout_ms: timeoutMs,
+		};
+		let response: EmbeddingResponse | undefined;
+		let responseIds = "";
+		try {
+			response = await postModelJson<EmbeddingResponse>(
+				provider.url,
+				apiKey,
+				{
+					model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
+					input,
+					encoding_format: "float",
+					...(provider.name === "SiliconFlow" ? { dimensions: DIMENSIONS } : {}),
+				},
+				requestSignal,
+				(res) => {
+					responseIds = modelResponseIds(res);
+				},
+			);
+			const vector = normalizedVector(
+				response?.data?.length === 1 ? response.data[0]?.embedding : undefined,
+			);
+			requestSignal.throwIfAborted();
+			if ((providerCooldownUntil.get(provider.name) ?? 0) <= started)
+				providerCooldownUntil.delete(provider.name);
+			event.elapsed_ms = Date.now() - started;
+			return {
+				ok: true,
+				vector,
+				usage: embeddingUsage(response?.usage?.prompt_tokens, provider.currency),
+				event,
+			};
+		} catch (error) {
+			event.elapsed_ms = Date.now() - started;
+			const superseded = Boolean(
+				supersededSignal?.aborted && !caller?.aborted && !timeoutSignal.aborted,
+			);
+			if (!superseded) {
+				event.http_status = error instanceof ModelRequestError ? error.status : undefined;
+				event.outcome = failureOutcome(error, timeoutSignal, caller);
+				if (event.outcome !== "cancelled" && event.outcome !== "timeout") {
+					event.detail = compactErrorDetail(error, responseIds);
+				}
+				if (error instanceof ModelRequestError && !caller?.aborted) {
+					if (!error.retryable) rejected.add(provider);
+					const until = cooldownUntil(error, Date.now());
+					if (until)
+						providerCooldownUntil.set(
+							provider.name,
+							Math.max(providerCooldownUntil.get(provider.name) ?? 0, until),
+						);
+				}
+			}
+			return {
+				ok: false,
+				error,
+				superseded,
+				usage: embeddingUsage(response?.usage?.prompt_tokens, provider.currency),
+				event,
+			};
+		}
+	}
 
 	async createEmbedding(
 		text: string,
 		signal?: AbortSignal,
 		onFallback?: (reason: string) => void,
 	): Promise<number[]> {
+		this.cacheHit = false;
+		this.lastProvider = undefined;
 		signal?.throwIfAborted();
 		const input = text?.trim();
 		if (!input) throw new Error("Text cannot be empty for embedding generation");
 
 		const configured = PROVIDERS.filter((provider) => Boolean(this.env[provider.key]));
 		if (!configured.length) throw new Error("No embedding provider is configured");
+
+		const cached = await readEdgeVector("embed-v1", input, DIMENSIONS);
+		signal?.throwIfAborted();
+		if (cached) {
+			this.cacheHit = true;
+			this.lastProvider = "cache";
+			return cached;
+		}
 
 		const finishBy = Date.now() + TOTAL_TIMEOUT_MS;
 		const budget = modelTimeout(TOTAL_TIMEOUT_MS, signal);
@@ -116,7 +236,188 @@ export class EmbeddingService {
 		let lastError = new Error("All embedding providers are cooling down");
 
 		for (const [round, limit] of ROUND_TIMEOUTS_MS.entries()) {
-			for (const [index, provider] of configured.entries()) {
+			let startIndex = 0;
+			// Round 1 staggered hedging: start primary immediately; if still pending after
+			// hedgeDelayMs, race backup in parallel and abort the losing in-flight request.
+			if (
+				round === 0 &&
+				configured.length >= 2 &&
+				this.hedgeDelayMs > 0 &&
+				eligible(configured[0]) &&
+				eligible(configured[1])
+			) {
+				const primary = configured[0];
+				const secondary = configured[1];
+				const primaryKey = this.env[primary.key];
+				const secondaryKey = this.env[secondary.key];
+				const remaining = finishBy - Date.now();
+				if (primaryKey && secondaryKey && !budget.aborted && remaining > 0) {
+					const primaryTimeoutMs = Math.min(limit, Math.max(remaining, Math.ceil(remaining / 2)));
+					const primaryCancel = new AbortController();
+					const primaryPromise = this.runAttempt(
+						primary,
+						primaryKey,
+						input,
+						primaryTimeoutMs,
+						++attempts,
+						budget,
+						signal,
+						rejected,
+						primaryCancel.signal,
+					);
+
+					let hedgeStarted = false;
+					let hedgeCancel: AbortController | undefined;
+					let hedgePromise: Promise<AttemptOutcome> | undefined;
+					let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+					const race = await new Promise<
+						| {
+								won: true;
+								vector: number[];
+								provider: Provider;
+								hedged: boolean;
+								outcome: Extract<AttemptOutcome, { ok: true }>;
+								primaryFailed?: Extract<AttemptOutcome, { ok: false }>;
+						  }
+						| {
+								won: false;
+								primaryOutcome: Extract<AttemptOutcome, { ok: false }>;
+								hedgeOutcome?: Extract<AttemptOutcome, { ok: false }>;
+						  }
+					>((resolve) => {
+						let settled = false;
+						let primaryOutcome: Extract<AttemptOutcome, { ok: false }> | undefined;
+						let hedgeOutcome: Extract<AttemptOutcome, { ok: false }> | undefined;
+
+						const win = (
+							provider: Provider,
+							hedged: boolean,
+							outcome: Extract<AttemptOutcome, { ok: true }>,
+						) => {
+							if (settled) return;
+							settled = true;
+							if (hedgeTimer) clearTimeout(hedgeTimer);
+							if (hedged) primaryCancel.abort();
+							else hedgeCancel?.abort();
+							resolve({
+								won: true,
+								vector: outcome.vector,
+								provider,
+								hedged,
+								outcome,
+								primaryFailed: primaryOutcome,
+							});
+						};
+
+						const maybeLose = () => {
+							if (settled) return;
+							if (primaryOutcome && (!hedgeStarted || hedgeOutcome)) {
+								settled = true;
+								if (hedgeTimer) clearTimeout(hedgeTimer);
+								resolve({ won: false, primaryOutcome, hedgeOutcome });
+							}
+						};
+
+						void primaryPromise.then((res) => {
+							if (res.ok) {
+								win(primary, false, res);
+								return;
+							}
+							primaryOutcome = res;
+							if (!hedgeStarted && hedgeTimer) clearTimeout(hedgeTimer);
+							if (signal?.aborted || budget.aborted) hedgeCancel?.abort();
+							maybeLose();
+						});
+
+						if (remaining > this.hedgeDelayMs) {
+							hedgeTimer = setTimeout(() => {
+								if (
+									settled ||
+									primaryOutcome ||
+									budget.aborted ||
+									signal?.aborted ||
+									!eligible(secondary)
+								)
+									return;
+								const hedgeRemaining = finishBy - Date.now();
+								if (hedgeRemaining <= 0) return;
+								hedgeStarted = true;
+								hedgeCancel = new AbortController();
+								const hedgeTimeoutMs = Math.min(
+									limit,
+									Math.max(hedgeRemaining, Math.ceil(hedgeRemaining / 2)),
+								);
+								hedgePromise = this.runAttempt(
+									secondary,
+									secondaryKey,
+									input,
+									hedgeTimeoutMs,
+									++attempts,
+									budget,
+									signal,
+									rejected,
+									hedgeCancel.signal,
+								);
+								void hedgePromise.then((res) => {
+									if (res.ok) {
+										win(secondary, true, res);
+										return;
+									}
+									hedgeOutcome = res;
+									if (!res.superseded) {
+										console.warn({
+											message: "embedding_hedge_failed",
+											request_id: this.requestId,
+											...res.event,
+										});
+									}
+									maybeLose();
+								});
+							}, this.hedgeDelayMs);
+						}
+					});
+
+					if (race.won) {
+						if (race.primaryFailed) {
+							this.emitAttempt(race.primaryFailed.usage, race.primaryFailed.event);
+							if (!fallbackNotified) {
+								fallbackNotified = true;
+								onFallback?.("EMBEDDING_FALLBACK");
+							}
+						}
+						this.emitAttempt(race.outcome.usage, race.outcome.event);
+						const loser = race.hedged ? primaryPromise : hedgePromise;
+						if (loser) this.ctx?.waitUntil(loser.catch(() => {}));
+						this.lastProvider = race.hedged
+							? race.primaryFailed
+								? race.provider.name
+								: `hedge:${race.provider.name}`
+							: race.provider.name;
+						writeEdgeVector("embed-v1", input, race.vector, EMBEDDING_CACHE_TTL_SECONDS, this.ctx);
+						return race.vector;
+					}
+
+					this.emitAttempt(race.primaryOutcome.usage, race.primaryOutcome.event);
+					if (race.hedgeOutcome) {
+						if (!fallbackNotified) {
+							fallbackNotified = true;
+							onFallback?.("EMBEDDING_FALLBACK");
+						}
+						this.emitAttempt(race.hedgeOutcome.usage, race.hedgeOutcome.event);
+					}
+					signal?.throwIfAborted();
+					const latestError = race.hedgeOutcome
+						? race.hedgeOutcome.error
+						: race.primaryOutcome.error;
+					lastError = latestError instanceof Error ? latestError : new Error(String(latestError));
+					// Skip primary (already tried), and skip secondary too if the hedge already ran in round 1.
+					startIndex = race.hedgeOutcome ? 2 : 1;
+				}
+			}
+
+			for (let index = startIndex; index < configured.length; index++) {
+				const provider = configured[index];
 				const apiKey = this.env[provider.key];
 				if (!apiKey || budget.aborted || !eligible(provider)) continue;
 				const remaining = finishBy - Date.now();
@@ -131,66 +432,25 @@ export class EmbeddingService {
 					fallbackNotified = true;
 					onFallback?.("EMBEDDING_FALLBACK");
 				}
-				const attemptSignal = modelTimeout(timeoutMs, budget);
-				const started = Date.now();
-				const event: EmbeddingAttempt = {
-					outcome: "success",
-					elapsed_ms: 0,
-					provider: provider.name,
-					attempt: ++attempts,
-					timeout_ms: timeoutMs,
-				};
-				let response: EmbeddingResponse | undefined;
-				let responseIds = "";
-				try {
-					response = await postModelJson<EmbeddingResponse>(
-						provider.url,
-						apiKey,
-						{
-							model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
-							input,
-							encoding_format: "float",
-							...(provider.name === "SiliconFlow" ? { dimensions: DIMENSIONS } : {}),
-						},
-						attemptSignal,
-						(res) => {
-							responseIds = modelResponseIds(res);
-						},
-					);
-					const vector = normalizedVector(
-						response?.data?.length === 1 ? response.data[0]?.embedding : undefined,
-					);
-					attemptSignal.throwIfAborted();
-					if ((providerCooldownUntil.get(provider.name) ?? 0) <= started)
-						providerCooldownUntil.delete(provider.name);
-					return vector;
-				} catch (error) {
-					event.http_status = error instanceof ModelRequestError ? error.status : undefined;
-					event.outcome = failureOutcome(error, attemptSignal, signal);
-					if (event.outcome !== "cancelled" && event.outcome !== "timeout") {
-						event.detail = compactErrorDetail(error, responseIds);
-					}
-					signal?.throwIfAborted();
-					lastError = error instanceof Error ? error : new Error(String(error));
-					if (error instanceof ModelRequestError) {
-						if (!error.retryable) rejected.add(provider);
-						const until = cooldownUntil(error, Date.now());
-						if (until)
-							providerCooldownUntil.set(
-								provider.name,
-								Math.max(providerCooldownUntil.get(provider.name) ?? 0, until),
-							);
-					}
-				} finally {
-					event.elapsed_ms = Date.now() - started;
-					const log = { message: "embedding_attempt", request_id: this.requestId, ...event };
-					if (event.outcome === "success") console.log(log);
-					else console.warn(log);
-					this.recordAttempt(
-						embeddingUsage(response?.usage?.prompt_tokens, provider.currency),
-						event,
-					);
+				const outcome = await this.runAttempt(
+					provider,
+					apiKey,
+					input,
+					timeoutMs,
+					++attempts,
+					budget,
+					signal,
+					rejected,
+				);
+				this.emitAttempt(outcome.usage, outcome.event);
+				if (outcome.ok) {
+					this.lastProvider = provider.name;
+					writeEdgeVector("embed-v1", input, outcome.vector, EMBEDDING_CACHE_TTL_SECONDS, this.ctx);
+					return outcome.vector;
 				}
+				signal?.throwIfAborted();
+				lastError =
+					outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
 			}
 		}
 		signal?.throwIfAborted();
