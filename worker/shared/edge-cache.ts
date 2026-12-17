@@ -3,6 +3,17 @@ import type { WaitUntilContext } from "../services/d1-utils.js";
 const CACHE_ORIGIN = "https://cache.apple-rag.internal/v1";
 const encoder = new TextEncoder();
 
+interface StaleEnvelope<T> {
+	__swe: 1;
+	freshUntil: number;
+	value: T;
+}
+
+export type StaleCacheRead<T> =
+	| { state: "miss" }
+	| { state: "fresh"; value: T }
+	| { state: "stale"; value: T };
+
 function defaultCache(): Cache | null {
 	return typeof caches !== "undefined" ? caches.default : null;
 }
@@ -45,6 +56,46 @@ export function writeEdgeJson(
 		await cache.put(req, res);
 	})().catch(() => {});
 	if (ctx) ctx.waitUntil(work);
+}
+
+export async function readEdgeJsonWithStale<T>(
+	namespace: string,
+	key: string,
+	now = Date.now(),
+): Promise<StaleCacheRead<T>> {
+	const raw = await readEdgeJson<StaleEnvelope<T> | T>(namespace, key);
+	if (raw === null) return { state: "miss" };
+	if (
+		typeof raw === "object" &&
+		raw !== null &&
+		"__swe" in raw &&
+		(raw as StaleEnvelope<T>).__swe === 1 &&
+		typeof (raw as StaleEnvelope<T>).freshUntil === "number"
+	) {
+		const env = raw as StaleEnvelope<T>;
+		return now < env.freshUntil
+			? { state: "fresh", value: env.value }
+			: { state: "stale", value: env.value };
+	}
+	return { state: "fresh", value: raw as T };
+}
+
+export function writeEdgeJsonWithStale<T>(
+	namespace: string,
+	key: string,
+	value: T,
+	freshTtlSeconds: number,
+	staleTtlSeconds: number,
+	ctx?: WaitUntilContext,
+	now = Date.now(),
+): void {
+	const maxAge = Math.max(freshTtlSeconds, staleTtlSeconds);
+	const envelope: StaleEnvelope<T> = {
+		__swe: 1,
+		freshUntil: now + freshTtlSeconds * 1000,
+		value,
+	};
+	writeEdgeJson(namespace, key, envelope, maxAge, ctx);
 }
 
 export async function readEdgeVector(

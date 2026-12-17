@@ -289,7 +289,10 @@ export class RerankerService {
 		signal?: AbortSignal,
 	): Promise<RerankerResponse & { model: string }> {
 		signal?.throwIfAborted();
+		const startedAt = Date.now();
 		let data: DecisionResponse | null = null;
+		let httpStatus: number | undefined;
+		let attemptOutcome = "success";
 		try {
 			const response = await fetch(provider.endpoint, {
 				method: "POST",
@@ -298,7 +301,9 @@ export class RerankerService {
 				signal: modelTimeout(DEEPINFRA_CONFIG.TIMEOUT_MS, signal),
 			});
 			onResponse(response);
+			httpStatus = response.status;
 			if (!response.ok) {
+				attemptOutcome = "http_error";
 				const body = await response.text().catch(() => "");
 				const reason = body.replaceAll(key, "[REDACTED]").slice(0, 500);
 				if (provider.name === "typesafe" && response.status === 451) {
@@ -314,6 +319,17 @@ export class RerankerService {
 				throw new ModelRequestError(`HTTP ${response.status}: ${reason}`, false, response.status);
 			}
 			data = (await response.json()) as DecisionResponse | null;
+		} catch (error) {
+			if (attemptOutcome === "success") {
+				attemptOutcome = signal?.aborted
+					? "cancelled"
+					: error instanceof DOMException && error.name === "TimeoutError"
+						? "timeout"
+						: error instanceof SyntaxError
+							? "invalid_response"
+							: "network_error";
+			}
+			throw error;
 		} finally {
 			this.recordUsage?.({
 				...pricedModelUsage(
@@ -323,6 +339,10 @@ export class RerankerService {
 					42,
 				),
 				model: provider.model,
+				provider: provider.name,
+				elapsedMs: Date.now() - startedAt,
+				attemptOutcome,
+				httpStatus: attemptOutcome === "http_error" ? httpStatus : undefined,
 			});
 		}
 		if (
@@ -354,7 +374,10 @@ export class RerankerService {
 		signal?: AbortSignal,
 	): Promise<RerankerResponse> {
 		signal?.throwIfAborted();
+		const startedAt = Date.now();
 		let response: RerankerResponse | undefined;
+		let httpStatus: number | undefined;
+		let attemptOutcome = "success";
 		try {
 			if (!this.env.DEEPINFRA_API_KEY)
 				throw new ModelRequestError("DEEPINFRA_API_KEY is not configured", false);
@@ -366,10 +389,26 @@ export class RerankerService {
 				onResponse,
 			);
 			return response;
+		} catch (error) {
+			if (error instanceof ModelRequestError && error.status) {
+				attemptOutcome = "http_error";
+				httpStatus = error.status;
+			} else if (signal?.aborted) {
+				attemptOutcome = "cancelled";
+			} else if (error instanceof DOMException && error.name === "TimeoutError") {
+				attemptOutcome = "timeout";
+			} else {
+				attemptOutcome = "network_error";
+			}
+			throw error;
 		} finally {
 			if (this.env.DEEPINFRA_API_KEY && this.recordUsage) {
 				const usage = {
 					model: DEEPINFRA_CONFIG.RERANKER_MODEL,
+					provider: "deepinfra",
+					elapsedMs: Date.now() - startedAt,
+					attemptOutcome,
+					httpStatus,
 					...pricedModelUsage(
 						"reranking",
 						response?.input_tokens ?? response?.inference_status?.tokens_input,

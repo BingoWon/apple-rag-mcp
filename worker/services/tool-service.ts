@@ -9,7 +9,7 @@ import {
 } from "../../shared/contracts.js";
 import { cleanQuerySafely } from "../services/query-cleaner.js";
 import { buildRateLimitMessage, extractClientInfo, searchTrace } from "../services/request-info.js";
-import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
+import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
 import type { RequestTiming } from "../shared/timing.js";
 import { isAppleUrl } from "../shared/web-url.js";
 import { accountStatus } from "./account.js";
@@ -22,6 +22,7 @@ import type { AuthContext, RateLimitResult, Services } from "./types.js";
 
 export type Operation = "search" | "fetch" | "browse";
 const BROWSE_CACHE_TTL_SECONDS = 300;
+const BROWSE_STALE_TTL_SECONDS = 86_400;
 
 export class ToolService {
 	constructor(private services: Services) {}
@@ -120,25 +121,41 @@ export class ToolService {
 					? null
 					: JSON.stringify([data.url ?? "", data.depth, data.page, data.limit]);
 				let listing: BrowseData | null = null;
+				let staleListing: BrowseData | null = null;
 				if (browseCacheKey) {
 					const cacheStart = Date.now();
-					listing = await readEdgeJson<BrowseData>("browse-v1", browseCacheKey);
+					const cached = await readEdgeJsonWithStale<BrowseData>("browse-v2", browseCacheKey);
 					signal.throwIfAborted();
-					if (listing) timing?.add("cache", Date.now() - cacheStart, "browse");
+					if (cached.state === "fresh") {
+						listing = cached.value;
+						timing?.add("cache", Date.now() - cacheStart, "browse");
+					} else if (cached.state === "stale") {
+						staleListing = cached.value;
+					}
 				}
 				if (!listing) {
 					const dbStart = Date.now();
-					listing = await this.services.database.browse(data, signal);
-					timing?.add("db", Date.now() - dbStart);
-					signal.throwIfAborted();
-					if (browseCacheKey) {
-						writeEdgeJson(
-							"browse-v1",
-							browseCacheKey,
-							listing,
-							BROWSE_CACHE_TTL_SECONDS,
-							this.services.ctx,
-						);
+					try {
+						listing = await this.services.database.browse(data, signal);
+						timing?.add("db", Date.now() - dbStart);
+						signal.throwIfAborted();
+						if (browseCacheKey) {
+							writeEdgeJsonWithStale(
+								"browse-v2",
+								browseCacheKey,
+								listing,
+								BROWSE_CACHE_TTL_SECONDS,
+								BROWSE_STALE_TTL_SECONDS,
+								this.services.ctx,
+							);
+						}
+					} catch (error) {
+						if (staleListing && !signal.aborted && !(error instanceof CatalogError)) {
+							timing?.add("cache", 0, "stale");
+							listing = staleListing;
+						} else {
+							throw error;
+						}
 					}
 				}
 				result = {
@@ -166,7 +183,7 @@ export class ToolService {
 					reason: rag.degradations.join(",") || null,
 				});
 			} else {
-				const page = await this.services.pages.getPage(data.url, signal, timing);
+				const page = await this.services.pages.getPage(data.url, signal, timing, quota.planType);
 				signal.throwIfAborted();
 				result = fetchOutput(data.url, page, accountStatus(auth, quota, channel));
 				log({
@@ -231,7 +248,12 @@ export class ToolService {
 					ok: false,
 					request_id: context.requestId,
 					outcome: error.outcome,
-					error: { code: error.reason, message: error.message, status: error.status },
+					error: {
+						code: error.reason,
+						message: error.message,
+						status: error.status,
+						...(error.candidates?.length ? { candidates: error.candidates } : {}),
+					},
 					url: error.url,
 					source,
 					provider: error.provider,

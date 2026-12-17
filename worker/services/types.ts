@@ -85,6 +85,7 @@ export interface DatabaseService {
 	semanticSearch(embedding: number[], options: SearchOptions): Promise<SearchResult[]>;
 	keywordSearch(query: string, options: SearchOptions): Promise<SearchResult[]>;
 	getPageByUrl(url: string): Promise<PageResult | null>;
+	suggestAppleDocUrls?(url: string, limit?: number): Promise<string[]>;
 	getCachedPage(url: string): Promise<StoredWebPage | null>;
 	cachePage(requestedUrl: string, page: StoredWebPage): Promise<void>;
 	reserveWebFetch(limit: number): Promise<boolean>;

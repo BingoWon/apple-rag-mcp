@@ -14,6 +14,95 @@ import { isDocCPage } from "../shared/url-utils.js";
 import { browseCatalog, type CatalogPage } from "./catalog.js";
 import type { StoredWebPage } from "./page-reader.js";
 
+const KEYWORD_STOPWORDS = new Set([
+	"a",
+	"an",
+	"and",
+	"are",
+	"as",
+	"at",
+	"be",
+	"by",
+	"can",
+	"do",
+	"does",
+	"for",
+	"from",
+	"get",
+	"how",
+	"in",
+	"into",
+	"is",
+	"it",
+	"not",
+	"of",
+	"on",
+	"or",
+	"set",
+	"that",
+	"the",
+	"this",
+	"to",
+	"use",
+	"using",
+	"what",
+	"when",
+	"where",
+	"which",
+	"with",
+]);
+
+/**
+ * Extract exact API symbol keys (lowercased, pre-paren) to match against the
+ * hash index `idx_chunks_symbol`. Always includes the whole trimmed query, plus
+ * up to 4 technical CamelCase / `@Attribute` / dotted identifiers inside long queries.
+ */
+export function extractSymbolCandidates(query: string): string[] {
+	const trimmed = query.trim();
+	const keys: string[] = [];
+	const push = (raw: string) => {
+		const cleaned = raw.replace(/^@+/, "").split("(")[0].trim().toLowerCase();
+		if (cleaned.length >= 2 && cleaned.length <= 120 && !keys.includes(cleaned)) {
+			keys.push(cleaned);
+		}
+	};
+	push(trimmed);
+	const tokens = trimmed.match(/@?[A-Za-z_][A-Za-z0-9_.()]*/g) ?? [];
+	for (const token of tokens) {
+		if (keys.length >= 5) break;
+		const head = token.replace(/^@+/, "").split("(")[0];
+		const parts = head.split(".").filter(Boolean);
+		const target = parts.length > 1 ? parts[parts.length - 1] : head;
+		const isTechnical =
+			token.startsWith("@") ||
+			token.includes("(") ||
+			/[a-z][A-Z]/.test(target) ||
+			/[A-Z]{2,}[a-z]/.test(target) ||
+			target.includes("_");
+		if (isTechnical && target.length >= 4) {
+			push(target);
+		}
+	}
+	return keys;
+}
+
+/**
+ * Build a sanitized PostgreSQL `to_tsquery('simple', ...)` OR expression for long
+ * multi-word queries (>= 4 words) so strict AND misses still retrieve top candidates.
+ */
+export function buildRelaxedTsQuery(query: string): string | null {
+	const rawTokens = query.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+	const unique: string[] = [];
+	for (const token of rawTokens) {
+		if (token.length < 3 || KEYWORD_STOPWORDS.has(token)) continue;
+		if (!unique.includes(token)) unique.push(token);
+	}
+	if (unique.length < 4) return null;
+	// Prefer longer, more specific API identifiers over generic short words.
+	const ranked = [...unique].sort((a, b) => b.length - a.length).slice(0, 6);
+	return ranked.join(" | ");
+}
+
 export class DatabaseService {
 	private sql: ReturnType<typeof postgres>;
 	private reconnecting: Promise<ReturnType<typeof postgres>> | null = null;
@@ -146,20 +235,60 @@ export class DatabaseService {
 	 */
 	async keywordSearch(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
 		const { resultCount = 5 } = options;
+		const symbolKeys = extractSymbolCandidates(query);
+		const relaxedTsQuery = buildRelaxedTsQuery(query);
+		const candidateLimit = Math.max(64, resultCount * 8);
 
 		try {
-			const results = await this.withReconnect(
-				(sql) => sql`
+			const results = await this.withReconnect((sql) => {
+				const symbolFilter =
+					symbolKeys.length <= 1
+						? sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ${symbolKeys[0] ?? ""}`
+						: sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ANY(ARRAY(SELECT jsonb_array_elements_text(${sql.json(symbolKeys)})))`;
+
+				if (relaxedTsQuery) {
+					return sql`
 	        WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects), exact AS MATERIALIZED (
  SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1))=lower(split_part(trim(${query}::text),'(',1))
+ WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND ${symbolFilter}
  ORDER BY length(url),url,id LIMIT ${resultCount}
  ), candidates AS MATERIALIZED (
  SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
  WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ plainto_tsquery('simple',${query})
  AND url NOT IN (SELECT url FROM retired)
  AND (SELECT count(*) FROM exact)<${resultCount}
- LIMIT ${Math.max(64, resultCount * 8)}
+ LIMIT ${candidateLimit}
+ ), relaxed AS MATERIALIZED (
+ SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
+ WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ to_tsquery('simple',${relaxedTsQuery})
+ AND url NOT IN (SELECT url FROM retired)
+ AND (SELECT count(*) FROM exact)+(SELECT count(*) FROM candidates)<${resultCount}
+ LIMIT ${candidateLimit}
+ ), ranked AS (
+ SELECT exact.*,2 AS tier,0::real AS score FROM exact
+ UNION ALL
+ SELECT c.*,1,ts_rank_cd(to_tsvector('simple',COALESCE(c.title,'') || ' ' || c.content),plainto_tsquery('simple',${query}))
+ FROM candidates c WHERE NOT EXISTS(SELECT 1 FROM exact WHERE exact.id=c.id)
+ UNION ALL
+ SELECT r.*,0,ts_rank_cd(to_tsvector('simple',COALESCE(r.title,'') || ' ' || r.content),to_tsquery('simple',${relaxedTsQuery}))
+ FROM relaxed r WHERE NOT EXISTS(SELECT 1 FROM exact WHERE exact.id=r.id) AND NOT EXISTS(SELECT 1 FROM candidates WHERE candidates.id=r.id)
+ )
+ SELECT id,url,title,content,chunk_index,total_chunks FROM ranked
+ ORDER BY tier DESC,score DESC,length(url),url,chunk_index,id LIMIT ${resultCount}
+	      `;
+				}
+
+				return sql`
+	        WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects), exact AS MATERIALIZED (
+ SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
+ WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND ${symbolFilter}
+ ORDER BY length(url),url,id LIMIT ${resultCount}
+ ), candidates AS MATERIALIZED (
+ SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
+ WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ plainto_tsquery('simple',${query})
+ AND url NOT IN (SELECT url FROM retired)
+ AND (SELECT count(*) FROM exact)<${resultCount}
+ LIMIT ${candidateLimit}
  ), ranked AS (
  SELECT exact.*,true AS symbol,0::real AS score FROM exact
  UNION ALL
@@ -168,8 +297,8 @@ export class DatabaseService {
  )
  SELECT id,url,title,content,chunk_index,total_chunks FROM ranked
  ORDER BY symbol DESC,score DESC,length(url),url,chunk_index,id LIMIT ${resultCount}
-	      `,
-			);
+	      `;
+			});
 
 			return results.map((row) => ({
 				id: row.id as string,
@@ -255,6 +384,111 @@ export class DatabaseService {
 		}
 	}
 
+	/**
+	 * Fast (<10ms) lookup of closest indexed Apple documentation URLs when a caller
+	 * hits a 404 (e.g., hallucinated framework prefix or Obj-C vs Swift signature mismatch).
+	 */
+	async suggestAppleDocUrls(url: string, limit = 3): Promise<string[]> {
+		let parsed: URL;
+		try {
+			parsed = new URL(url);
+		} catch {
+			return [];
+		}
+		if (
+			parsed.hostname !== "developer.apple.com" ||
+			!/^\/documentation\/.+/i.test(parsed.pathname)
+		) {
+			return [];
+		}
+		const segments = parsed.pathname
+			.toLowerCase()
+			.split("/")
+			.filter(Boolean)
+			.slice(1)
+			.map((s) => {
+				try {
+					return decodeURIComponent(s);
+				} catch {
+					return s;
+				}
+			});
+		if (!segments.length) return [];
+
+		const framework = segments[0];
+		const parent = segments.length >= 3 ? segments[segments.length - 2] : "";
+		const leafRaw = segments[segments.length - 1];
+		const leafClean = leafRaw
+			.replace(/-swift\.[a-z.]+$/i, "")
+			.replace(/\([^)]*\)/g, "")
+			.replace(/:.*$/, "")
+			.trim();
+		const symbolKeys: string[] = [];
+		for (const candidate of [leafClean, parent]) {
+			if (candidate && candidate.length >= 3 && !symbolKeys.includes(candidate)) {
+				symbolKeys.push(candidate);
+			}
+		}
+
+		const suggestions: string[] = [];
+		try {
+			if (symbolKeys.length > 0) {
+				const hintToken = parent || framework;
+				const rows = await this.withReconnect((sql) => {
+					const filter =
+						symbolKeys.length === 1
+							? sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ${symbolKeys[0]}`
+							: sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ANY(ARRAY(SELECT jsonb_array_elements_text(${sql.json(symbolKeys)})))`;
+					return sql<{ url: string }[]>`
+            SELECT url FROM (
+              SELECT url,
+                CASE WHEN ${hintToken} <> '' AND lower(url) LIKE ${`%/${hintToken}%`} THEN 0
+                     WHEN lower(url) LIKE ${`https://developer.apple.com/documentation/${framework}/%`} THEN 1
+                     ELSE 2 END AS prio,
+                length(url) AS ulen
+              FROM chunks
+              WHERE chunk_index = 0 AND title IS NOT NULL AND ${filter}
+                AND url NOT IN (SELECT url FROM resolved_doc_redirects)
+              ORDER BY prio, ulen, url
+              LIMIT ${limit * 4}
+            ) s
+          `;
+				});
+				for (const row of rows) {
+					if (!suggestions.includes(row.url)) suggestions.push(row.url);
+					if (suggestions.length >= limit) return suggestions;
+				}
+			}
+
+			// Fallback for article slugs (e.g. "confirming-the-user-s-physical-location")
+			const words = leafClean
+				.split(/[^a-z0-9]+/)
+				.filter((w) => w.length >= 3 && !KEYWORD_STOPWORDS.has(w))
+				.slice(0, 5);
+			if (words.length >= 2) {
+				const ftsQuery = `${framework} ${words.join(" ")}`.trim();
+				const rows = await this.withReconnect(
+					(sql) => sql<{ url: string }[]>`
+            SELECT url FROM chunks
+            WHERE chunk_index = 0
+              AND to_tsvector('simple', COALESCE(title, '') || ' ' || content) @@ plainto_tsquery('simple', ${ftsQuery})
+              AND url LIKE 'https://developer.apple.com/documentation/%'
+              AND url NOT IN (SELECT url FROM resolved_doc_redirects)
+            ORDER BY CASE WHEN lower(url) LIKE ${`https://developer.apple.com/documentation/${framework}/%`} THEN 0 ELSE 1 END, length(url)
+            LIMIT ${limit * 3}
+          `,
+				);
+				for (const row of rows) {
+					if (!suggestions.includes(row.url)) suggestions.push(row.url);
+					if (suggestions.length >= limit) return suggestions;
+				}
+			}
+		} catch {
+			// Best-effort hint only — never mask the original 404.
+		}
+		return suggestions;
+	}
+
 	async browse(input: BrowseInput, signal: AbortSignal) {
 		const createReader = (tx: postgres.Sql) => ({
 			pages: async (urls: string[], offset: number, limit: number) => {
@@ -327,7 +561,15 @@ export class DatabaseService {
 			sql.begin(async (tx) => {
 				await tx`SET LOCAL lock_timeout = '2s'`;
 				await tx`SELECT pg_advisory_xact_lock(782641)`;
-				const ttl = page.status === 200 ? 86400 : 300;
+				// Official Apple non-DocC pages (App Store Connect Help, Guidelines) rarely change;
+				// cache them for 7 days while keeping third-party pages at 24h and errors at 5m.
+				const ttl =
+					page.status !== 200
+						? 300
+						: page.source === "apple" &&
+								(page.provider === "apple_http" || page.provider === "apple_json")
+							? 604_800
+							: 86_400;
 				await tx`DELETE FROM web_page_cache WHERE expires_at <= now()`;
 				await tx`DELETE FROM web_page_aliases WHERE expires_at <= now()`;
 				await tx`INSERT INTO web_page_cache (url, result, expires_at, fetched_at)

@@ -4,7 +4,8 @@ import { AppleAPIClient } from "../collector/AppleAPIClient.js";
 import { ContentProcessor } from "../collector/ContentProcessor.js";
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import type { DatabaseService, PageResult } from "../services/types.js";
-import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
+import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
+import { extractHtmlMarkdown } from "../shared/html-markdown.js";
 import { logger } from "../shared/logger.js";
 import { readText } from "../shared/read-text.js";
 import type { RequestTiming } from "../shared/timing.js";
@@ -46,6 +47,7 @@ export class PageReadError extends Error {
 		readonly upstreamStatus?: number,
 		readonly cacheHit = false,
 		readonly spentProviderBudget = false,
+		readonly candidates?: string[],
 	) {
 		super(message);
 	}
@@ -63,6 +65,7 @@ const firecrawlSchema = z.object({
 });
 
 const INDEXED_PAGE_CACHE_TTL_SECONDS = 600;
+const INDEXED_PAGE_STALE_TTL_SECONDS = 86_400;
 
 export class PageReader {
 	constructor(
@@ -71,7 +74,12 @@ export class PageReader {
 		private readonly ctx?: WaitUntilContext,
 	) {}
 
-	async getPage(input: string, signal: AbortSignal, timing?: RequestTiming): Promise<ReadPage> {
+	async getPage(
+		input: string,
+		signal: AbortSignal,
+		timing?: RequestTiming,
+		planType?: string,
+	): Promise<ReadPage> {
 		let url: string;
 		try {
 			url = publicUrl(input);
@@ -112,8 +120,8 @@ export class PageReader {
 		let page: StoredWebPage;
 		try {
 			page = isAppleUrl(url)
-				? await this.readApple(url, deadline, indexAvailable)
-				: await this.readWeb(url, deadline);
+				? await this.readApple(url, deadline, indexAvailable, planType)
+				: await this.readWeb(url, deadline, planType);
 		} catch (error) {
 			signal.throwIfAborted();
 			if (indexAvailable && error instanceof PageReadError && error.reason === "PAGE_NOT_FOUND") {
@@ -170,21 +178,33 @@ export class PageReader {
 	private async indexed(url: string, timing?: RequestTiming) {
 		const cacheKey = this.pageCacheKey(url);
 		const cacheStart = Date.now();
-		const cached = await readEdgeJson<PageResult>("page-v1", cacheKey);
-		if (cached?.content?.trim()) {
+		const cached = await readEdgeJsonWithStale<PageResult>("page-v2", cacheKey);
+		if (cached.state === "fresh" && cached.value?.content?.trim()) {
 			timing?.add("cache", Date.now() - cacheStart, "page");
-			return cached;
+			return cached.value;
 		}
 		const dbStart = Date.now();
 		try {
 			const stored = await this.database.getPageByUrl(url);
 			timing?.add("db", Date.now() - dbStart);
 			if (stored?.content?.trim()) {
-				writeEdgeJson("page-v1", cacheKey, stored, INDEXED_PAGE_CACHE_TTL_SECONDS, this.ctx);
+				writeEdgeJsonWithStale(
+					"page-v2",
+					cacheKey,
+					stored,
+					INDEXED_PAGE_CACHE_TTL_SECONDS,
+					INDEXED_PAGE_STALE_TTL_SECONDS,
+					this.ctx,
+				);
 			}
 			return stored;
 		} catch {
 			timing?.add("db", Date.now() - dbStart, "err");
+			if (cached.state === "stale" && cached.value?.content?.trim()) {
+				logger.warn("Page index unavailable; serving stale edge cache.");
+				timing?.add("cache", 0, "stale");
+				return cached.value;
+			}
 			logger.warn("Page index unavailable; trying live retrieval.");
 			return undefined;
 		}
@@ -202,12 +222,14 @@ export class PageReader {
 		url: string,
 		signal: AbortSignal,
 		indexAvailable: boolean,
+		planType?: string,
 	): Promise<StoredWebPage> {
 		let finalUrl = url;
+		let finalResponse: Response | undefined;
 		for (let hop = 0; ; hop++) {
 			const response = await fetch(finalUrl, { redirect: "manual", signal });
-			await response.body?.cancel();
 			if ([301, 302, 303, 307, 308].includes(response.status)) {
+				await response.body?.cancel();
 				const location = response.headers.get("location");
 				if (!location || hop >= 5)
 					throw new PageReadError(
@@ -225,21 +247,34 @@ export class PageReader {
 						"invalid",
 					);
 				}
-				if (!isAppleUrl(target)) return this.readWeb(target, signal);
+				if (!isAppleUrl(target)) return this.readWeb(target, signal, planType);
 				finalUrl = target;
 				continue;
 			}
-			if (response.status === 404 || response.status === 410)
-				this.checkTarget(response.status, finalUrl, "apple_http");
-			if (!response.ok) return this.readWeb(finalUrl, signal);
+			if (response.status === 404 || response.status === 410) {
+				await response.body?.cancel();
+				const candidates =
+					indexAvailable && this.database.suggestAppleDocUrls
+						? await this.database.suggestAppleDocUrls(finalUrl, 3).catch(() => [])
+						: [];
+				this.checkTarget(response.status, finalUrl, "apple_http", false, false, candidates);
+			}
+			if (!response.ok) {
+				await response.body?.cancel();
+				return this.readWeb(finalUrl, signal, planType);
+			}
+			finalResponse = response;
 			break;
 		}
 		if (indexAvailable && finalUrl !== url) {
 			const stored = await this.indexed(finalUrl);
-			if (stored?.content?.trim())
+			if (stored?.content?.trim()) {
+				await finalResponse?.body?.cancel();
 				return { ...stored, source: "apple", provider: "index", status: 200 };
+			}
 		}
 		if (isDocCPage(new URL(finalUrl))) {
+			await finalResponse?.body?.cancel();
 			const [raw] = await new AppleAPIClient().fetchDocuments([finalUrl], signal);
 			signal.throwIfAborted();
 			if (raw?.data) {
@@ -254,11 +289,42 @@ export class PageReader {
 						status: 200,
 					};
 			}
+			return this.readWeb(finalUrl, signal, planType);
 		}
-		return this.readWeb(finalUrl, signal);
+		// Official non-DocC Apple pages (e.g. App Store Connect Help, App Store guidelines,
+		// privacy details) serve full static HTML; extract directly before spending Firecrawl budget.
+		if (finalResponse) {
+			const contentType = finalResponse.headers.get("content-type") ?? "";
+			if (!contentType || contentType.includes("text/html") || contentType.includes("xhtml")) {
+				try {
+					const html = await readText(finalResponse, 2_000_000);
+					signal.throwIfAborted();
+					const extracted = extractHtmlMarkdown(html, finalUrl);
+					if (extracted) {
+						return {
+							url: finalUrl,
+							title: extracted.title,
+							content: extracted.markdown,
+							source: "apple",
+							provider: "apple_http",
+							status: 200,
+						};
+					}
+				} catch {
+					signal.throwIfAborted();
+				}
+			} else {
+				await finalResponse.body?.cancel();
+			}
+		}
+		return this.readWeb(finalUrl, signal, planType);
 	}
 
-	private async readWeb(url: string, signal: AbortSignal): Promise<StoredWebPage> {
+	private async readWeb(
+		url: string,
+		signal: AbortSignal,
+		planType?: string,
+	): Promise<StoredWebPage> {
 		try {
 			await assertPublicHost(url, signal);
 		} catch (error) {
@@ -278,14 +344,20 @@ export class PageReader {
 				"invalid",
 			);
 		}
-		const limit = Number(this.env.FIRECRAWL_DAILY_LIMIT ?? 25);
-		if (!Number.isInteger(limit) || limit < 0)
+		const baseLimit = Number(this.env.FIRECRAWL_DAILY_LIMIT ?? 25);
+		if (!Number.isInteger(baseLimit) || baseLimit < 0)
 			throw new PageReadError(
 				"PROVIDER_CONFIGURATION",
 				"Webpage reading is temporarily unavailable.",
 				503,
 			);
-		if (!(await this.database.reserveWebFetch(limit)))
+		// Reserve a protected daily Firecrawl pool for Pro/Enterprise subscribers so
+		// anonymous traffic exhausting the base cap cannot block paid users.
+		const effectiveLimit =
+			baseLimit > 0 && (planType === "pro" || planType === "enterprise")
+				? Math.max(baseLimit * 4, 100)
+				: baseLimit;
+		if (!(await this.database.reserveWebFetch(effectiveLimit)))
 			throw new PageReadError(
 				"PROVIDER_BUDGET_EXCEEDED",
 				"The daily webpage reading allowance has been reached. Try again tomorrow.",
@@ -390,9 +462,11 @@ export class PageReader {
 		provider: string,
 		cacheHit = false,
 		spentProviderBudget = false,
+		candidates?: string[],
 	): void {
 		if (status >= 200 && status < 300) return;
 		const missing = status === 404 || status === 410;
+		const hasCandidates = missing && candidates && candidates.length > 0;
 		throw new PageReadError(
 			missing
 				? "PAGE_NOT_FOUND"
@@ -402,7 +476,9 @@ export class PageReader {
 						? "ACCESS_BLOCKED"
 						: "UPSTREAM_FAILED",
 			missing
-				? "The target website reports that this page does not exist."
+				? hasCandidates
+					? "The target website reports that this page does not exist. Closest indexed Apple documentation URLs:"
+					: "The target website reports that this page does not exist."
 				: "The target website did not allow the page to be read.",
 			missing ? 404 : status === 429 ? 429 : 502,
 			missing ? "no_content" : status === 429 ? "limited" : "failed",
@@ -411,6 +487,7 @@ export class PageReader {
 			status,
 			cacheHit,
 			spentProviderBudget,
+			hasCandidates ? candidates : undefined,
 		);
 	}
 }

@@ -8,7 +8,7 @@ import type {
 	SearchResult,
 	SearchTrace,
 } from "../services/types.js";
-import { readEdgeJson, writeEdgeJson } from "../shared/edge-cache.js";
+import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
 import { logger } from "../shared/logger.js";
 import type { Env } from "../shared/types.js";
 import { DatabaseService } from "./database.js";
@@ -18,6 +18,7 @@ import { RerankerService, rankingRoute } from "./reranker.js";
 import { SearchEngine } from "./search-engine.js";
 
 const SEARCH_CACHE_TTL_SECONDS = 180;
+const SEARCH_STALE_TTL_SECONDS = 86_400;
 
 interface CachedSearchPayload {
 	results: SearchResult[];
@@ -60,17 +61,21 @@ export class RAGService {
 			trimmedQuery.toLowerCase(),
 		]);
 		const cacheStart = Date.now();
-		const cached = await readEdgeJson<CachedSearchPayload>("search-v1", cacheKey);
+		const cached = await readEdgeJsonWithStale<CachedSearchPayload>("search-v2", cacheKey);
 		signal?.throwIfAborted();
-		if (cached && Array.isArray(cached.results) && cached.results.length > 0) {
+		if (
+			cached.state === "fresh" &&
+			Array.isArray(cached.value?.results) &&
+			cached.value.results.length > 0
+		) {
 			request.timing?.add("cache", Date.now() - cacheStart, "search");
 			return {
 				success: true,
 				degradations: [],
 				query: trimmedQuery,
-				results: cached.results,
-				additionalUrls: cached.additionalUrls ?? [],
-				count: cached.results.length,
+				results: cached.value.results,
+				additionalUrls: cached.value.additionalUrls ?? [],
+				count: cached.value.results.length,
 				processing_time_ms: Date.now() - startTime,
 			};
 		}
@@ -109,11 +114,12 @@ export class RAGService {
 				`RAG query completed (${(elapsed / 1000).toFixed(1)}s) - results: ${results.length}`,
 			);
 			if (search.degradations.length === 0 && results.length > 0) {
-				writeEdgeJson(
-					"search-v1",
+				writeEdgeJsonWithStale(
+					"search-v2",
 					cacheKey,
 					{ results, additionalUrls: search.additionalUrls },
 					SEARCH_CACHE_TTL_SECONDS,
+					SEARCH_STALE_TTL_SECONDS,
 					this.ctx,
 				);
 			}
@@ -129,6 +135,25 @@ export class RAGService {
 			return result;
 		} catch (error) {
 			fatalError = error;
+			if (
+				!signal?.aborted &&
+				cached.state === "stale" &&
+				Array.isArray(cached.value?.results) &&
+				cached.value.results.length > 0
+			) {
+				logger.warn("Search upstream failed; serving stale edge cache fallback.");
+				request.timing?.add("cache", 0, "stale");
+				result = {
+					success: true,
+					degradations: ["STALE_CACHE_FALLBACK"],
+					query: trimmedQuery,
+					results: cached.value.results,
+					additionalUrls: cached.value.additionalUrls ?? [],
+					count: cached.value.results.length,
+					processing_time_ms: Date.now() - startTime,
+				};
+				return result;
+			}
 			throw error;
 		} finally {
 			this.ctx.waitUntil(usage.flush());

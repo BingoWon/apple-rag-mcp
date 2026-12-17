@@ -9,6 +9,10 @@ export type EmbeddingAttempt = EmbeddingAttempts[number] & {
 export interface ModelUsageEvent {
 	category: "jev" | "embedding" | "reranking";
 	model?: string;
+	provider?: string;
+	elapsedMs?: number;
+	attemptOutcome?: string;
+	httpStatus?: number;
 	inputTokens?: number;
 	currency?: "USD" | "CNY";
 	costNanos?: number;
@@ -66,12 +70,12 @@ export function createModelUsageRecorder(
 								event.costNanos ?? null,
 								event.costSource ?? null,
 								requestId ?? null,
-								event.attempt?.provider ?? null,
+								event.attempt?.provider ?? event.provider ?? null,
 								event.attempt?.attempt ?? null,
 								event.attempt?.timeout_ms ?? null,
-								event.attempt?.elapsed_ms ?? null,
-								event.attempt?.outcome ?? null,
-								event.attempt?.http_status ?? null,
+								event.attempt?.elapsed_ms ?? event.elapsedMs ?? null,
+								event.attempt?.outcome ?? event.attemptOutcome ?? null,
+								event.attempt?.http_status ?? event.httpStatus ?? null,
 								event.model ?? null,
 							),
 					),
