@@ -826,7 +826,18 @@
 		"reason_placeholder_fetch": "例如 PAGE_NOT_FOUND",
 		"reason_placeholder_default": "例如 RATE_LIMITED",
 		"reply_saved_email_failed": "回复已保存（用户登录后可见），但邮件通知发送失败。",
-		"view": "查看"
+		"view": "查看",
+		"hide_probes": "隐藏探针流量",
+		"hide_probes_hint": "过滤 MCP 目录扫描器与空参数探针请求",
+		"model_latency_title": "模型阶段耗时拆解",
+		"model_latency_subtitle": "按厂商拆解向量化与重排阶段的 P50 / P95 耗时及异常率",
+		"model_stage": "阶段",
+		"model_provider": "提供商",
+		"model_error_rate": "异常率",
+		"model_stage_embedding": "向量化 (Embedding)",
+		"model_stage_jev": "Jev 重排",
+		"model_stage_microsoft_decision": "Microsoft Decision",
+		"model_stage_reranking": "Qwen 兜底重排"
 	},
 	"notfound": {
 		"title": "页面不存在",
@@ -1197,7 +1208,10 @@
 		"pulse_label": "近 {{count}} 期变更脉冲",
 		"pulse_high_impact": "{{count}} 条高影响",
 		"clear_filters": "清除筛选",
-		"showing_of": "已显示 {{shown}} / {{total}} 条"
+		"showing_of": "已显示 {{shown}} / {{total}} 条",
+		"copy_rss": "复制 RSS 订阅链接",
+		"rss_copied": "已复制 RSS 订阅链接",
+		"rss_copied_framework": "已复制 {{framework}} 专属 RSS 订阅链接"
 	},
 	"mcp_oauth": {
 		"login_label": "MCP OAuth 2.1 授权",

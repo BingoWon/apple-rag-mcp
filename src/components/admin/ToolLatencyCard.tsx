@@ -2,7 +2,7 @@ import { IconArrowUpRight, IconGauge } from "@tabler/icons-react";
 import { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
-import type { AdminDashboardStats } from "@/types";
+import type { AdminDashboardStats, ModelCostCategory } from "@/types";
 import { TOOL_KINDS, type ToolKind } from "../../../shared/tool-activity";
 import { type ChartSeries, SvgChart } from "../charts/SvgChart";
 import { buildTrendBuckets } from "../charts/TrendChart";
@@ -21,6 +21,21 @@ const P95_THRESHOLDS: Record<ToolKind, { warn: number; slow: number }> = {
 	search: { warn: 3500, slow: 6000 },
 	fetch: { warn: 1500, slow: 3500 },
 	browse: { warn: 1000, slow: 2500 },
+};
+
+const MODEL_STAGE_LABELS: Record<ModelCostCategory, string> = {
+	embedding: "admin.model_stage_embedding",
+	jev: "admin.model_stage_jev",
+	microsoft_decision: "admin.model_stage_microsoft_decision",
+	reranking: "admin.model_stage_reranking",
+};
+
+const PROVIDER_LABELS: Record<string, string> = {
+	deepinfra: "DeepInfra",
+	siliconflow: "SiliconFlow",
+	typesafe: "TypeSafe",
+	zenmux: "ZenMux",
+	microsoft: "Microsoft",
 };
 
 function formatLatency(ms: number | null | undefined, compact = false): string {
@@ -248,6 +263,79 @@ export function ToolLatencyCard({
 			</div>
 
 			<p className="mt-2 text-xs leading-5 text-muted">{t("admin.latency_note")}</p>
+
+			{stats && stats.model_latency.length > 0 && (
+				<div className="mt-4 overflow-x-auto border-t border-border pt-4">
+					<div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+						<h4 className="text-xs font-semibold text-foreground">
+							{t("admin.model_latency_title")}
+						</h4>
+						<p className="text-xs text-muted">{t("admin.model_latency_subtitle")}</p>
+					</div>
+					<table className="w-full text-right text-xs tabular-nums">
+						<thead className="border-b border-border text-muted">
+							<tr>
+								<th scope="col" className="py-2 text-left font-medium">
+									{t("admin.model_stage")}
+								</th>
+								<th scope="col" className="py-2 text-left font-medium">
+									{t("admin.model_provider")}
+								</th>
+								<th scope="col" className="py-2 font-medium">
+									{t("admin.latency_samples")}
+								</th>
+								<th scope="col" className="py-2 font-medium">
+									{t("admin.model_error_rate")}
+								</th>
+								<th scope="col" className="py-2 font-medium">
+									{t("admin.latency_p50")}
+								</th>
+								<th scope="col" className="py-2 font-medium">
+									{t("admin.latency_p95")}
+								</th>
+								<th scope="col" className="py-2 font-medium">
+									{t("admin.latency_avg")}
+								</th>
+							</tr>
+						</thead>
+						<tbody>
+							{stats.model_latency.map((row) => {
+								const errRate = row.samples > 0 ? (row.errors / row.samples) * 100 : 0;
+								return (
+									<tr
+										key={`${row.stage}:${row.provider}`}
+										className="border-b border-border last:border-0"
+									>
+										<th scope="row" className="py-2.5 text-left font-medium text-foreground">
+											{t(MODEL_STAGE_LABELS[row.stage])}
+										</th>
+										<td className="py-2.5 text-left text-muted">
+											{PROVIDER_LABELS[row.provider] ?? row.provider}
+										</td>
+										<td className="text-muted">{formatCount(row.samples)}</td>
+										<td
+											className={
+												errRate >= 10
+													? "font-medium text-destructive"
+													: errRate > 0
+														? "text-amber-600 dark:text-amber-400"
+														: "text-muted"
+											}
+										>
+											{row.errors > 0
+												? `${errRate.toFixed(1)}% (${formatCount(row.errors)})`
+												: "0%"}
+										</td>
+										<td className="font-medium text-foreground">{formatLatency(row.p50_ms)}</td>
+										<td className="font-semibold text-foreground">{formatLatency(row.p95_ms)}</td>
+										<td className="text-muted">{formatLatency(row.avg_ms)}</td>
+									</tr>
+								);
+							})}
+						</tbody>
+					</table>
+				</div>
+			)}
 		</Card>
 	);
 }

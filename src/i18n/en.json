@@ -839,7 +839,18 @@
 		"reason_placeholder_fetch": "e.g. PAGE_NOT_FOUND",
 		"reason_placeholder_default": "e.g. RATE_LIMITED",
 		"reply_saved_email_failed": "Reply saved in-app, but the email notification could not be sent.",
-		"view": "View"
+		"view": "View",
+		"hide_probes": "Hide probes",
+		"hide_probes_hint": "Exclude MCP directory scanners and empty-argument bot probes",
+		"model_latency_title": "Model stage latency",
+		"model_latency_subtitle": "Per-provider embedding and reranker latency across recorded attempts",
+		"model_stage": "Stage",
+		"model_provider": "Provider",
+		"model_error_rate": "Errors",
+		"model_stage_embedding": "Embedding",
+		"model_stage_jev": "Jev Rerank",
+		"model_stage_microsoft_decision": "Microsoft Decision",
+		"model_stage_reranking": "Qwen Reranker"
 	},
 	"notfound": {
 		"title": "Page Not Found",
@@ -1199,7 +1210,10 @@
 		"pulse_label": "{{count}}-period change pulse",
 		"pulse_high_impact": "{{count}} high-impact",
 		"clear_filters": "Clear",
-		"showing_of": "Showing {{shown}} of {{total}}"
+		"showing_of": "Showing {{shown}} of {{total}}",
+		"copy_rss": "Copy RSS feed URL",
+		"rss_copied": "RSS feed URL copied",
+		"rss_copied_framework": "{{framework}} RSS feed URL copied"
 	},
 	"mcp_oauth": {
 		"login_label": "MCP OAuth 2.1",

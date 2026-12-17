@@ -7,6 +7,7 @@ export interface AdminStatsQuery {
 	channel?: ToolChannel;
 	start?: string;
 	end?: string;
+	exclude_probes?: boolean;
 }
 
 export interface AdminStatsPoint {
@@ -87,9 +88,21 @@ export interface AdminToolLatencySeries {
 
 export type AdminToolLatency = Record<ToolKind, AdminToolLatencySeries>;
 
+export interface AdminModelStageLatency {
+	stage: ModelCostCategory;
+	provider: string;
+	samples: number;
+	errors: number;
+	p50_ms: number | null;
+	p95_ms: number | null;
+	avg_ms: number | null;
+	max_ms: number | null;
+}
+
 export interface AdminDashboardStats {
 	billing: AdminBillingStats;
 	model_costs: AdminModelCosts;
+	model_latency: AdminModelStageLatency[];
 	channels: Record<ToolChannel, AdminMetricStats>;
 	latency: AdminToolLatency;
 	start: string;

@@ -1,12 +1,15 @@
 import {
 	IconArrowRight,
 	IconBraces,
+	IconCheck,
 	IconClock,
+	IconCopy,
 	IconRss,
 	IconSearch,
 	IconX,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import toast from "react-hot-toast";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router-dom";
 import { Footer } from "@/components/layout/Footer";
@@ -18,6 +21,7 @@ import { UpdatesSelect } from "@/components/updates/UpdatesSelect";
 import { usePageScroll } from "@/hooks/usePageScroll";
 import { ApiError, api } from "@/lib/api";
 import type { CorpusStats } from "@/types";
+import { copyText } from "@/utils/clipboard";
 import { parseUTCDate } from "../../shared/datetime";
 import {
 	type DigestPeriodType,
@@ -106,6 +110,26 @@ export default function UpdatesPage() {
 	const [feedError, setFeedError] = useState(false);
 
 	const [loadingMore, setLoadingMore] = useState(false);
+	const [copiedRss, setCopiedRss] = useState(false);
+	const rssHref = framework
+		? `/updates/rss.xml?framework=${encodeURIComponent(framework)}`
+		: "/updates/rss.xml";
+	const jsonFeedHref = framework
+		? `/updates/feed.json?framework=${encodeURIComponent(framework)}`
+		: "/updates/feed.json";
+	const copyRssUrl = useCallback(async () => {
+		const absolute = `${window.location.origin}${rssHref}`;
+		try {
+			await copyText(absolute);
+			setCopiedRss(true);
+			toast.success(
+				framework ? t("updates.rss_copied_framework", { framework }) : t("updates.rss_copied"),
+			);
+			window.setTimeout(() => setCopiedRss(false), 2000);
+		} catch {
+			toast.error(t("common.copy_failed"));
+		}
+	}, [framework, rssHref, t]);
 
 	// Load summary, corpus stats, and both daily & weekly digest histories in parallel
 	useEffect(() => {
@@ -319,24 +343,39 @@ export default function UpdatesPage() {
 						</p>
 					</div>
 
-					<div className="flex items-center gap-2">
+					<div className="flex flex-wrap items-center gap-2">
+						<div className="inline-flex h-8 items-center overflow-hidden rounded-lg border border-border bg-card">
+							<a
+								href={rssHref}
+								target="_blank"
+								rel="noopener noreferrer"
+								className="inline-flex h-full items-center gap-1.5 px-3 text-xs font-medium leading-none text-muted transition-colors duration-150 hover:bg-surface hover:text-foreground"
+							>
+								<IconRss className="h-3.5 w-3.5 text-subtle" aria-hidden="true" />
+								<span>{framework ? `RSS · ${framework}` : "RSS"}</span>
+							</a>
+							<button
+								type="button"
+								onClick={() => void copyRssUrl()}
+								aria-label={t("updates.copy_rss")}
+								title={t("updates.copy_rss")}
+								className="inline-flex h-full items-center border-l border-border px-2 text-subtle transition-colors duration-150 hover:bg-surface hover:text-foreground"
+							>
+								{copiedRss ? (
+									<IconCheck className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+								) : (
+									<IconCopy className="h-3.5 w-3.5" aria-hidden="true" />
+								)}
+							</button>
+						</div>
 						<a
-							href="/api/updates/rss.xml"
-							target="_blank"
-							rel="noopener noreferrer"
-							className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium leading-none text-muted transition-colors duration-150 hover:border-border-strong hover:bg-surface hover:text-foreground"
-						>
-							<IconRss className="h-3.5 w-3.5 text-subtle" aria-hidden="true" />
-							<span>RSS</span>
-						</a>
-						<a
-							href="/api/updates/feed.json"
+							href={jsonFeedHref}
 							target="_blank"
 							rel="noopener noreferrer"
 							className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium leading-none text-muted transition-colors duration-150 hover:border-border-strong hover:bg-surface hover:text-foreground"
 						>
 							<IconBraces className="h-3.5 w-3.5 text-subtle" aria-hidden="true" />
-							<span>JSON Feed</span>
+							<span>{framework ? `JSON · ${framework}` : "JSON Feed"}</span>
 						</a>
 					</div>
 				</header>

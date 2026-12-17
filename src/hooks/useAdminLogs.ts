@@ -21,6 +21,7 @@ export function useAdminLogs(kind: AdminLogKind) {
 						"end",
 						"from",
 						"to",
+						"exclude_probes",
 					].includes(key),
 				),
 			),

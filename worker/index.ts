@@ -137,6 +137,18 @@ app.get("/vs/:slug", (c) => {
 	return page ?? c.notFound();
 });
 
+app.get("/updates/rss.xml", (c) => {
+	const url = new URL(c.req.url);
+	url.pathname = "/updates/rss.xml";
+	return apiApp.fetch(new Request(url, c.req.raw), c.env, c.executionCtx);
+});
+
+app.get("/updates/feed.json", (c) => {
+	const url = new URL(c.req.url);
+	url.pathname = "/updates/feed.json";
+	return apiApp.fetch(new Request(url, c.req.raw), c.env, c.executionCtx);
+});
+
 app.get("/updates/digest/:period/:key", (c) =>
 	renderDigestPage(
 		c.env,

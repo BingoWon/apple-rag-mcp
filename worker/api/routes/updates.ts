@@ -65,11 +65,31 @@ async function withEdgeCache(
 	return response;
 }
 
+function parseSyndicationFramework(raw: string | undefined): string | null {
+	const value = raw?.trim();
+	if (!value) return null;
+	if (!/^[A-Za-z0-9 ._+/-]{1,80}$/.test(value)) return null;
+	return value;
+}
+
 export function renderUpdatesRssXml(
 	digests: readonly DocChangeDigest[],
 	events: readonly DocChangeEventItem[],
+	framework?: string | null,
 ): string {
 	const items: string[] = [];
+	const feedTitle = framework
+		? `Apple RAG — ${framework} Docs Pulse`
+		: "Apple RAG — Apple Developer Docs Pulse";
+	const pageLink = framework
+		? `${SITE_ORIGIN}/updates?framework=${encodeURIComponent(framework)}`
+		: `${SITE_ORIGIN}/updates`;
+	const selfLink = framework
+		? `${SITE_ORIGIN}/updates/rss.xml?framework=${encodeURIComponent(framework)}`
+		: `${SITE_ORIGIN}/updates/rss.xml`;
+	const feedDescription = framework
+		? `Live Apple Developer Documentation change radar and structured diffs for ${framework}, tracked by Apple RAG.`
+		: "Live Apple Developer Documentation change radar, structured diffs, and AI trend digests tracked by Apple RAG.";
 
 	for (const digest of digests) {
 		const title = `[${digest.period_type === "weekly" ? "Weekly" : "Daily"} Digest] ${digest.content_en.headline}`;
@@ -110,10 +130,10 @@ export function renderUpdatesRssXml(
 		'<?xml version="1.0" encoding="UTF-8"?>',
 		'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
 		"  <channel>",
-		"    <title>Apple RAG — Apple Developer Docs Pulse</title>",
-		`    <link>${SITE_ORIGIN}/updates</link>`,
-		`    <atom:link href="${SITE_ORIGIN}/api/updates/rss.xml" rel="self" type="application/rss+xml" />`,
-		"    <description>Live Apple Developer Documentation change radar, structured diffs, and AI trend digests tracked by Apple RAG.</description>",
+		`    <title>${escapeXml(feedTitle)}</title>`,
+		`    <link>${escapeXml(pageLink)}</link>`,
+		`    <atom:link href="${escapeXml(selfLink)}" rel="self" type="application/rss+xml" />`,
+		`    <description>${escapeXml(feedDescription)}</description>`,
 		"    <language>en-us</language>",
 		`    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>`,
 		...items,
@@ -372,8 +392,9 @@ app.get("/digests", async (c) => {
 });
 
 app.get("/rss.xml", async (c) => {
+	const framework = parseSyndicationFramework(c.req.query("framework"));
 	const url = new URL(c.req.url);
-	url.search = "";
+	url.search = framework ? `?framework=${encodeURIComponent(framework.toLowerCase())}` : "";
 	return withEdgeCache(
 		url.toString(),
 		SYNDICATION_TTL,
@@ -382,24 +403,35 @@ app.get("/rss.xml", async (c) => {
 			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const [digests, events] = await Promise.all([
-					sql<DocChangeDigest[]>`
-						SELECT id::int, period_type, period_key, window_start, window_end, status,
-						       provider, model, neurons_estimated::int, stats, content_en, content_zh, generated_at
-						FROM doc_change_digests
-						ORDER BY generated_at DESC
-						LIMIT 5
-					`,
-					sql<DocChangeEventItem[]>`
-						SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-						       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
-						FROM doc_change_events
-						WHERE significance IN ('high', 'medium')
-						ORDER BY detected_at DESC, id DESC
-						LIMIT 40
-					`,
+					framework
+						? Promise.resolve<DocChangeDigest[]>([])
+						: sql<DocChangeDigest[]>`
+							SELECT id::int, period_type, period_key, window_start, window_end, status,
+							       provider, model, neurons_estimated::int, stats, content_en, content_zh, generated_at
+							FROM doc_change_digests
+							ORDER BY generated_at DESC
+							LIMIT 5
+						`,
+					framework
+						? sql<DocChangeEventItem[]>`
+							SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
+							       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
+							FROM doc_change_events
+							WHERE lower(framework) = lower(${framework})
+							ORDER BY detected_at DESC, id DESC
+							LIMIT 40
+						`
+						: sql<DocChangeEventItem[]>`
+							SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
+							       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
+							FROM doc_change_events
+							WHERE significance IN ('high', 'medium')
+							ORDER BY detected_at DESC, id DESC
+							LIMIT 40
+						`,
 				]);
 
-				const xml = renderUpdatesRssXml(digests, events);
+				const xml = renderUpdatesRssXml(digests, events, framework);
 				return new Response(xml, {
 					headers: {
 						"Content-Type": "application/rss+xml; charset=utf-8",
@@ -419,8 +451,9 @@ app.get("/rss.xml", async (c) => {
 });
 
 app.get("/feed.json", async (c) => {
+	const framework = parseSyndicationFramework(c.req.query("framework"));
 	const url = new URL(c.req.url);
-	url.search = "";
+	url.search = framework ? `?framework=${encodeURIComponent(framework.toLowerCase())}` : "";
 	return withEdgeCache(
 		url.toString(),
 		SYNDICATION_TTL,
@@ -429,30 +462,48 @@ app.get("/feed.json", async (c) => {
 			const sql = openReportDatabase(c.env, "updates");
 			try {
 				const [digests, events] = await Promise.all([
-					sql<DocChangeDigest[]>`
-						SELECT id::int, period_type, period_key, window_start, window_end, status,
-						       provider, model, neurons_estimated::int, stats, content_en, content_zh, generated_at
-						FROM doc_change_digests
-						ORDER BY generated_at DESC
-						LIMIT 5
-					`,
-					sql<DocChangeEventItem[]>`
-						SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
-						       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
-						FROM doc_change_events
-						WHERE significance IN ('high', 'medium')
-						ORDER BY detected_at DESC, id DESC
-						LIMIT 40
-					`,
+					framework
+						? Promise.resolve<DocChangeDigest[]>([])
+						: sql<DocChangeDigest[]>`
+							SELECT id::int, period_type, period_key, window_start, window_end, status,
+							       provider, model, neurons_estimated::int, stats, content_en, content_zh, generated_at
+							FROM doc_change_digests
+							ORDER BY generated_at DESC
+							LIMIT 5
+						`,
+					framework
+						? sql<DocChangeEventItem[]>`
+							SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
+							       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
+							FROM doc_change_events
+							WHERE lower(framework) = lower(${framework})
+							ORDER BY detected_at DESC, id DESC
+							LIMIT 40
+						`
+						: sql<DocChangeEventItem[]>`
+							SELECT id::int, url, framework, title, symbol_kind, change_kind, significance,
+							       sweep_source, summary, change_flags, left(diff_snippet,${DIFF_PREVIEW_LIMIT}) AS diff_snippet, source_modified_at, detected_at
+							FROM doc_change_events
+							WHERE significance IN ('high', 'medium')
+							ORDER BY detected_at DESC, id DESC
+							LIMIT 40
+						`,
 				]);
 
 				const feed = {
 					version: "https://jsonfeed.org/version/1.1",
-					title: "Apple RAG — Apple Developer Docs Pulse",
-					home_page_url: `${SITE_ORIGIN}/updates`,
-					feed_url: `${SITE_ORIGIN}/api/updates/feed.json`,
-					description:
-						"Live Apple Developer Documentation change radar, structured diffs, and AI trend digests.",
+					title: framework
+						? `Apple RAG — ${framework} Docs Pulse`
+						: "Apple RAG — Apple Developer Docs Pulse",
+					home_page_url: framework
+						? `${SITE_ORIGIN}/updates?framework=${encodeURIComponent(framework)}`
+						: `${SITE_ORIGIN}/updates`,
+					feed_url: framework
+						? `${SITE_ORIGIN}/updates/feed.json?framework=${encodeURIComponent(framework)}`
+						: `${SITE_ORIGIN}/updates/feed.json`,
+					description: framework
+						? `Live Apple Developer Documentation change radar and structured diffs for ${framework}.`
+						: "Live Apple Developer Documentation change radar, structured diffs, and AI trend digests.",
 					items: [
 						...digests.map((d) => ({
 							id: `apple-rag-digest:${d.period_type}:${d.period_key}`,

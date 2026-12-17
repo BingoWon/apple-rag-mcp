@@ -1,4 +1,4 @@
-import { IconCalendar, IconCheck, IconRefresh } from "@tabler/icons-react";
+import { IconCalendar, IconCheck, IconFilter, IconRefresh } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AdminStatsCards } from "@/components/admin/AdminStatsCards";
@@ -87,7 +87,11 @@ export default function AdminDashboard() {
 					onTimeRangeChange={(period) => {
 						setCustomOpen(false);
 						setRangeError(false);
-						setQuery((value) => ({ period, channel: value.channel }));
+						setQuery((value) => ({
+							period,
+							channel: value.channel,
+							exclude_probes: value.exclude_probes,
+						}));
 					}}
 				/>
 				<Button
@@ -99,6 +103,22 @@ export default function AdminDashboard() {
 				>
 					<IconCalendar className="h-3.5 w-3.5" />
 					{t("admin.stats_custom")}
+				</Button>
+				<Button
+					variant={query.exclude_probes ? "primary" : "secondary"}
+					size="sm"
+					aria-pressed={Boolean(query.exclude_probes)}
+					onClick={() =>
+						setQuery((value) => ({
+							...value,
+							exclude_probes: value.exclude_probes ? undefined : true,
+						}))
+					}
+					className="gap-1.5"
+					title={t("admin.hide_probes_hint")}
+				>
+					<IconFilter className="h-3.5 w-3.5" />
+					{t("admin.hide_probes")}
 				</Button>
 				<span
 					className="ml-auto text-xs text-muted"
@@ -143,6 +163,7 @@ export default function AdminDashboard() {
 							start: customStart,
 							end: customEnd,
 							channel: value.channel,
+							exclude_probes: value.exclude_probes,
 						}));
 					}}
 				>

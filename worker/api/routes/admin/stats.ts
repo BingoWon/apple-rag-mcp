@@ -3,12 +3,14 @@ import type {
 	AdminDashboardStats,
 	AdminMetricStats,
 	AdminModelCosts,
+	AdminModelStageLatency,
 	AdminStatsQuery,
 	AdminToolLatency,
 	AdminToolLatencySeries,
 	ModelCostCategory,
 	ModelCostCurrency,
 } from "../../../../shared/admin-stats.js";
+import { notProbeSql, type ToolLogTable } from "../../../../shared/probe-filter.js";
 import { TOOL_KINDS, type ToolKind } from "../../../../shared/tool-activity.js";
 import { TOOL_CHANNELS, type ToolChannel } from "../../../../shared/tool-channels.js";
 import { emptyOutcomes, TOOL_OUTCOMES } from "../../../../shared/tool-outcomes.js";
@@ -130,6 +132,16 @@ const latencySeriesSchema = z.object({
 	max_ms: z.number().nullable(),
 	points: z.array(latencyPointSchema),
 });
+const modelStageLatencySchema = z.object({
+	stage: modelCostCategory,
+	provider: z.string(),
+	samples: z.number(),
+	errors: z.number(),
+	p50_ms: z.number().nullable(),
+	p95_ms: z.number().nullable(),
+	avg_ms: z.number().nullable(),
+	max_ms: z.number().nullable(),
+});
 const errorSchema = z.object({
 	success: z.boolean(),
 	error: z.object({ code: z.string(), message: z.string() }),
@@ -144,6 +156,10 @@ const statsRoute = createRoute({
 			start: z.iso.date().optional(),
 			end: z.iso.date().optional(),
 			channel: z.enum(TOOL_CHANNELS).optional(),
+			exclude_probes: z
+				.enum(["1", "true", "0", "false"])
+				.optional()
+				.transform((v) => v === "1" || v === "true"),
 		}),
 	},
 	responses: {
@@ -160,6 +176,7 @@ const statsRoute = createRoute({
 							bucket: z.enum(["hour", "day"]),
 							generated_at: z.string(),
 							model_costs: modelCostsSchema,
+							model_latency: z.array(modelStageLatencySchema),
 							billing: z.object({
 								history_complete: z.boolean(),
 								synced_at: z.string().nullable(),
@@ -234,12 +251,16 @@ app.openapi(statsRoute, async (c) => {
 		const format = range.bucket === "hour" ? "%Y-%m-%dT%H" : "%Y-%m-%d";
 		const statements = METRICS.map(({ key, table }) => {
 			const isRequest = key === "searches" || key === "fetches" || key === "browses";
+			const probeFilter =
+				isRequest && query.exclude_probes ? ` WHERE ${notProbeSql(table as ToolLogTable)}` : "";
 			const source =
 				isRequest && range.bucket === "day"
-					? `(SELECT created_at,channel,outcome,1 calls FROM ${table}
+					? `(SELECT created_at,channel,outcome,1 calls FROM ${table}${probeFilter}
 					UNION ALL SELECT day,channel,outcome,calls FROM usage_daily WHERE tool='${table.split("_")[0]}')`
-					: table;
-			const weight = source === table ? "1" : "calls";
+					: isRequest && query.exclude_probes
+						? `(SELECT created_at,channel,outcome FROM ${table}${probeFilter})`
+						: table;
+			const weight = isRequest && range.bucket === "day" ? "calls" : "1";
 			const statuses =
 				key === "searches" || key === "fetches" || key === "browses"
 					? TOOL_OUTCOMES.map(
@@ -455,7 +476,7 @@ app.openapi(statsRoute, async (c) => {
 			 ${query.channel ? "AND channel = ?" : ""}
 			 GROUP BY bucket, cost_category, currency`,
 		).bind(MICROSOFT_DECISION_MODEL, start, end, ...(query.channel ? [query.channel] : []));
-		const latencyTableMap: Record<ToolKind, string> = {
+		const latencyTableMap: Record<ToolKind, ToolLogTable> = {
 			search: "search_logs",
 			browse: "browse_logs",
 			fetch: "fetch_logs",
@@ -464,6 +485,7 @@ app.openapi(statsRoute, async (c) => {
 		const latencyEndBound = new Date(range.end + DAY).toISOString().slice(0, 10);
 		const latencyQueries = TOOL_KINDS.map((tool) => {
 			const table = latencyTableMap[tool];
+			const probeClause = query.exclude_probes ? `AND ${notProbeSql(table)}` : "";
 			return c.env.DB.prepare(
 				`WITH samples AS (
 					SELECT strftime('${format}', created_at, '+8 hours') AS bucket, response_time_ms AS ms
@@ -473,6 +495,7 @@ app.openapi(statsRoute, async (c) => {
 					  AND outcome IN ('success', 'degraded')
 					  AND response_time_ms IS NOT NULL
 					  AND response_time_ms > 0
+					  ${probeClause}
 					  ${query.channel ? "AND channel = ?" : ""}
 				),
 				by_bucket AS (
@@ -504,6 +527,50 @@ app.openapi(statsRoute, async (c) => {
 				...(query.channel ? [query.channel] : []),
 			);
 		});
+		const modelLatencyQuery = c.env.DB.prepare(
+			`WITH samples AS (
+				SELECT
+					CASE WHEN model = ? THEN 'microsoft_decision' ELSE category END AS stage,
+					COALESCE(
+						provider,
+						CASE
+							WHEN model = ? THEN 'microsoft'
+							WHEN category = 'jev' THEN 'typesafe'
+							WHEN category = 'reranking' THEN 'deepinfra'
+							ELSE 'unknown'
+						END
+					) AS provider,
+					elapsed_ms AS ms,
+					attempt_outcome
+				FROM model_usage_events
+				WHERE created_at >= ? AND created_at < ?
+				  AND elapsed_ms IS NOT NULL
+				  AND elapsed_ms > 0
+				  ${query.channel ? "AND channel = ?" : ""}
+			),
+			ranked AS (
+				SELECT stage, provider, ms, attempt_outcome,
+					ROW_NUMBER() OVER (PARTITION BY stage, provider ORDER BY ms) AS rn,
+					COUNT(*) OVER (PARTITION BY stage, provider) AS cnt
+				FROM samples
+			)
+			SELECT stage, provider,
+				MAX(cnt) AS samples,
+				SUM(CASE WHEN attempt_outcome IS NOT NULL AND attempt_outcome <> 'success' THEN 1 ELSE 0 END) AS errors,
+				ROUND(AVG(ms)) AS avg_ms,
+				MAX(ms) AS max_ms,
+				MAX(CASE WHEN rn = CAST((cnt + 1) / 2 AS INTEGER) THEN ms END) AS p50_ms,
+				MAX(CASE WHEN rn = MIN(cnt, MAX(1, CAST((cnt * 95 + 99) / 100 AS INTEGER))) THEN ms END) AS p95_ms
+			FROM ranked
+			GROUP BY stage, provider
+			ORDER BY stage, samples DESC`,
+		).bind(
+			MICROSOFT_DECISION_MODEL,
+			MICROSOFT_DECISION_MODEL,
+			start,
+			end,
+			...(query.channel ? [query.channel] : []),
+		);
 		const [
 			receipts,
 			billingPeople,
@@ -511,6 +578,7 @@ app.openapi(statsRoute, async (c) => {
 			billingSync,
 			modelRows,
 			modelCoverage,
+			modelLatencyRows,
 			...latencyResults
 		] = await c.env.DB.batch<Record<string, unknown>>([
 			c.env.DB.prepare(
@@ -525,6 +593,7 @@ app.openapi(statsRoute, async (c) => {
 			c.env.DB.prepare("SELECT completed_at FROM billing_history_sync WHERE id=1"),
 			modelCostQuery,
 			c.env.DB.prepare("SELECT MIN(created_at) AS first_recorded_at FROM model_usage_events"),
+			modelLatencyQuery,
 			...latencyQueries,
 		]);
 		const timelineDates = metrics.searches.points.map(({ date }) => date);
@@ -578,9 +647,24 @@ app.openapi(statsRoute, async (c) => {
 			);
 			if (point) point.count += Number(row.amount);
 		}
+		const modelLatency: AdminModelStageLatency[] = (modelLatencyRows?.results ?? [])
+			.filter((row) =>
+				["jev", "microsoft_decision", "embedding", "reranking"].includes(String(row.stage)),
+			)
+			.map((row) => ({
+				stage: row.stage as ModelCostCategory,
+				provider: String(row.provider ?? "unknown"),
+				samples: Number(row.samples) || 0,
+				errors: Number(row.errors) || 0,
+				p50_ms: nullableLatency(row.p50_ms),
+				p95_ms: nullableLatency(row.p95_ms),
+				avg_ms: nullableLatency(row.avg_ms),
+				max_ms: nullableLatency(row.max_ms),
+			}));
 		const data: AdminDashboardStats = {
 			billing,
 			model_costs: modelCosts,
+			model_latency: modelLatency,
 			start,
 			end,
 			timezone: "Asia/Singapore",

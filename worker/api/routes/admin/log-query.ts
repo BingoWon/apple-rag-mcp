@@ -1,6 +1,12 @@
 import { z } from "@hono/zod-openapi";
+import { notProbeSql, type ToolLogTable } from "../../../../shared/probe-filter.js";
 import { TOOL_CHANNELS } from "../../../../shared/tool-channels.js";
 import { TOOL_OUTCOMES } from "../../../../shared/tool-outcomes.js";
+
+const boolFlag = z
+	.enum(["1", "true", "0", "false"])
+	.optional()
+	.transform((v) => v === "1" || v === "true");
 
 export const logQuerySchema = z
 	.object({
@@ -17,6 +23,7 @@ export const logQuerySchema = z
 		end: z.iso.date().optional(),
 		from: z.iso.datetime({ offset: true }).optional(),
 		to: z.iso.datetime({ offset: true }).optional(),
+		exclude_probes: boolFlag,
 	})
 	.refine((q) => !q.start || !q.end || q.start <= q.end, {
 		message: "Start date must not be after end date",
@@ -45,6 +52,11 @@ export function logConditions(
 	};
 	equal("channel", query.channel);
 	equal("outcome", query.outcome);
+	if (query.exclude_probes) {
+		const table: ToolLogTable =
+			kind === "search" ? "search_logs" : kind === "fetch" ? "fetch_logs" : "browse_logs";
+		clauses.push(notProbeSql(table));
+	}
 	if (query.reason?.trim()) {
 		clauses.push("instr(','||upper(coalesce(error_code,''))||',', ','||upper(?)||',')>0");
 		values.push(query.reason.trim());

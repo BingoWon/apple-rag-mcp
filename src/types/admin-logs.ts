@@ -43,6 +43,7 @@ export interface AdminLogFilters {
 	cache?: string;
 	start?: string;
 	end?: string;
+	exclude_probes?: string;
 }
 export interface AdminLogsResponse {
 	logs: AdminLog[];

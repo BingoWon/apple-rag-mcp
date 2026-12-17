@@ -1,4 +1,9 @@
-import { IconAdjustmentsHorizontal, IconRefresh, IconSearch } from "@tabler/icons-react";
+import {
+	IconAdjustmentsHorizontal,
+	IconFilter,
+	IconRefresh,
+	IconSearch,
+} from "@tabler/icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/Badge";
@@ -217,6 +222,7 @@ export function AdminLogs({ kind }: { kind: AdminLogKind }) {
 								if (filters.from) values.from = filters.from;
 								if (filters.to) values.to = filters.to;
 							}
+							if (filters.exclude_probes === "true") values.exclude_probes = "true";
 							logs.apply(values);
 						}}
 					>
@@ -242,6 +248,23 @@ export function AdminLogs({ kind }: { kind: AdminLogKind }) {
 							t("admin.col_outcome"),
 							TOOL_OUTCOMES.map((value) => ({ value, label: t(`admin.stats_${value}`) })),
 						)}
+						<Button
+							type="button"
+							size="sm"
+							variant={filters.exclude_probes === "true" ? "primary" : "secondary"}
+							aria-pressed={filters.exclude_probes === "true"}
+							onClick={() => {
+								const next: AdminLogFilters = { ...filters };
+								if (next.exclude_probes === "true") delete next.exclude_probes;
+								else next.exclude_probes = "true";
+								logs.apply(next);
+							}}
+							title={t("admin.hide_probes_hint")}
+							className="gap-1.5"
+						>
+							<IconFilter className="h-3.5 w-3.5" />
+							{t("admin.hide_probes")}
+						</Button>
 						<Button type="submit" size="sm" disabled={logs.loading}>
 							{t("admin.apply_filters")}
 						</Button>

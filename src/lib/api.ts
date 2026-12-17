@@ -290,7 +290,10 @@ class ApiClient {
 
 	async getAdminStats(query: AdminStatsQuery, signal?: AbortSignal) {
 		return this.get<AdminDashboardStats>("/admin/stats", {
-			params: { ...query },
+			params: {
+				...query,
+				exclude_probes: query.exclude_probes ? "true" : undefined,
+			},
 			signal,
 		});
 	}

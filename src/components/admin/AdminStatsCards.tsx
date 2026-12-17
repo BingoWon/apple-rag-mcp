@@ -332,6 +332,7 @@ export function AdminStatsCards({
 	const detailQuery = new URLSearchParams({
 		...(stats ? { from: stats.start, to: stats.end } : {}),
 		...(query.channel ? { channel: query.channel } : {}),
+		...(query.exclude_probes ? { exclude_probes: "true" } : {}),
 	}).toString();
 	return (
 		<div className="space-y-8" aria-busy={loading}>
