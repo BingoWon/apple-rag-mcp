@@ -66,6 +66,11 @@ const firecrawlSchema = z.object({
 
 const INDEXED_PAGE_CACHE_TTL_SECONDS = 600;
 const INDEXED_PAGE_STALE_TTL_SECONDS = 86_400;
+const APPLE_FETCH_HEADERS = {
+	"User-Agent": "Apple-RAG-MCP/1.0 (+https://apple-rag.com)",
+	Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+	"Accept-Language": "en-US,en;q=0.9",
+};
 
 export class PageReader {
 	constructor(
@@ -227,7 +232,11 @@ export class PageReader {
 		let finalUrl = url;
 		let finalResponse: Response | undefined;
 		for (let hop = 0; ; hop++) {
-			const response = await fetch(finalUrl, { redirect: "manual", signal });
+			const response = await fetch(finalUrl, {
+				redirect: "manual",
+				signal,
+				headers: APPLE_FETCH_HEADERS,
+			});
 			if ([301, 302, 303, 307, 308].includes(response.status)) {
 				await response.body?.cancel();
 				const location = response.headers.get("location");

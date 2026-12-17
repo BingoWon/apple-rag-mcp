@@ -13,6 +13,7 @@ import {
 	searchSuccessSchema,
 } from "../../shared/contracts.js";
 import { MCPAuthenticationError } from "../mcp-auth/auth-middleware.js";
+import { mcpWwwAuthenticateHeader } from "../mcp-auth/mcp-oauth.js";
 import type { AuthContext, Services } from "../services/types.js";
 import { logger } from "../shared/logger.js";
 import { RequestTiming } from "../shared/timing.js";
@@ -81,9 +82,7 @@ export class MCPProtocolHandler {
 						headers: {
 							"Cache-Control": "no-store",
 							"Server-Timing": timing.toHeader(),
-							...(invalid
-								? { "WWW-Authenticate": 'Bearer realm="apple-rag-mcp", error="invalid_token"' }
-								: {}),
+							...(invalid ? { "WWW-Authenticate": mcpWwwAuthenticateHeader() } : {}),
 						},
 					},
 				);

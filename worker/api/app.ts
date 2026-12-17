@@ -5,6 +5,7 @@ import { requestId } from "hono/request-id";
 import { timing } from "hono/timing";
 import packageJson from "../../package.json";
 import { createCLIRoutes } from "../cli/routes.js";
+import { createMCPOAuthManageRoutes } from "../mcp-auth/mcp-oauth-routes.js";
 import { setGlobalAlertUrl } from "../shared/logger.js";
 import { createCorsMiddleware, securityHeaders } from "./middleware/cors.js";
 import adminRoutes from "./routes/admin/index.js";
@@ -66,6 +67,7 @@ apiApp.use("*", async (c, next) => {
 
 apiApp.route("/auth", authRoutes);
 apiApp.route("/cli", createCLIRoutes());
+apiApp.route("/mcp-oauth", createMCPOAuthManageRoutes());
 apiApp.route("/oauth", oauthRoutes);
 apiApp.route("/contact-messages", contactMessagesRoutes);
 apiApp.route("/users", userRoutes);

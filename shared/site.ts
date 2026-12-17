@@ -9,12 +9,12 @@ export const SITE_PAGES: Record<string, SitePage> = {
 	"/": {
 		title: "Apple RAG — Apple Developer Knowledge for AI Agents",
 		description:
-			"Connect your AI agent via MCP or CLI to search Apple docs and WWDC transcripts, browse SwiftUI and UIKit by topic, and read source pages.",
+			"Connect your AI agent via MCP or CLI to search Apple docs and WWDC transcripts, browse 400+ Apple framework catalogs by topic, and read source pages.",
 		indexable: true,
 		zh: {
 			title: "Apple RAG — 面向智能体的 Apple 开发知识服务",
 			description:
-				"通过 MCP 或 CLI，让智能体搜索 Apple 开发文档与 WWDC 字幕，按主题浏览 SwiftUI 和 UIKit，再读取所需原文。",
+				"通过 MCP 或 CLI，让智能体搜索 Apple 开发文档与 WWDC 字幕，按主题浏览 400+ Apple 官方框架目录，再读取所需原文。",
 		},
 	},
 	"/connect": {
@@ -85,6 +85,15 @@ export const SITE_PAGES: Record<string, SitePage> = {
 		zh: {
 			title: "确认 CLI 授权 — Apple RAG",
 			description: "查看并确认 CLI 设备访问你的 Apple RAG 账号。",
+		},
+	},
+	"/mcp/authorize": {
+		title: "Approve MCP Client Access — Apple RAG",
+		description: "Review and approve an MCP client connection to your Apple RAG account.",
+		indexable: false,
+		zh: {
+			title: "确认 MCP 客户端授权 — Apple RAG",
+			description: "查看并确认 MCP 客户端访问你的 Apple RAG 账号。",
 		},
 	},
 	"/overview": {
@@ -209,7 +218,7 @@ export function getSiteMetadata(pathname: string, language = "en") {
 							"Semantic Search",
 							"Keyword Search",
 							"Hybrid Search",
-							"SwiftUI and UIKit Topic Navigation",
+							"400+ Apple Framework Topic Catalogs",
 							"Apple Developer Documentation",
 							"WWDC Video Transcripts",
 							"MCP Access",

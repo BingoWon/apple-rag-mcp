@@ -6,6 +6,7 @@ import { lazyWithRecovery } from "@/lib/deployment-recovery";
 const ConnectPage = lazyWithRecovery(() => import("@/pages/ConnectPage"));
 const UpdatesPage = lazyWithRecovery(() => import("@/pages/UpdatesPage"));
 const CLIAuthorizePage = lazyWithRecovery(() => import("@/pages/cli/AuthorizePage"));
+const MCPAuthorizePage = lazyWithRecovery(() => import("@/pages/mcp/AuthorizePage"));
 const DashboardLayout = lazyWithRecovery(() => import("@/components/layout/DashboardLayout"));
 const HomePage = lazyWithRecovery(() => import("@/pages/HomePage"));
 const LoginPage = lazyWithRecovery(() => import("@/pages/auth/LoginPage"));
@@ -75,6 +76,7 @@ export function AppRouter() {
 				</Route>
 
 				<Route path="/cli/authorize" element={<CLIAuthorizePage />} />
+				<Route path="/mcp/authorize" element={<MCPAuthorizePage />} />
 
 				{/* Dashboard (auth-protected) */}
 				<Route

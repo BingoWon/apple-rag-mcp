@@ -5,6 +5,7 @@ import { useLocation } from "react-router-dom";
 import { z } from "zod";
 import { CLIAccess } from "@/components/settings/CLIAccess";
 import { DeleteAccount } from "@/components/settings/DeleteAccount";
+import { MCPAccess } from "@/components/settings/MCPAccess";
 import { PasswordManagement } from "@/components/settings/PasswordManagement";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card";
@@ -120,6 +121,7 @@ export default function SettingsPage() {
 				</CardContent>
 			</Card>
 
+			<MCPAccess />
 			<CLIAccess />
 			<PasswordManagement />
 			<DeleteAccount />

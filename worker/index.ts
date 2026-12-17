@@ -15,6 +15,13 @@ import { HEALTH_STATUS, SERVER_MANIFEST } from "./mcp/manifest.js";
 import { MCPProtocolHandler } from "./mcp/protocol-handler.js";
 import { AuthMiddleware } from "./mcp-auth/auth-middleware.js";
 import {
+	MCP_OAUTH_ISSUER,
+	MCPOAuthService,
+	mcpAuthorizationServerMetadata,
+	mcpProtectedResourceMetadata,
+} from "./mcp-auth/mcp-oauth.js";
+import { mcpOAuthRoutes } from "./mcp-auth/mcp-oauth-routes.js";
+import {
 	renderClientGuidePage,
 	renderComparisonPage,
 	renderDigestPage,
@@ -69,7 +76,8 @@ async function handleMCPRequest(c: {
 
 	const handler = new MCPProtocolHandler(
 		() => createServices(c.env, c.executionCtx, "mcp"),
-		(request) => new AuthMiddleware(c.env.DB, c.executionCtx).optionalAuth(request),
+		(request) =>
+			new AuthMiddleware(c.env.DB, c.executionCtx, c.env.JWT_SECRET).optionalAuth(request),
 	);
 	const response = handler.handleRequest(c.req.raw);
 	c.executionCtx.waitUntil(response.catch(() => {}));
@@ -144,8 +152,20 @@ app.get("/updates/framework/:slug", (c) =>
 
 app.route("/api", apiApp);
 app.route("/oauth/cli", cliOAuthRoutes);
+app.use(
+	"/.well-known/*",
+	cors({
+		origin: "*",
+		allowMethods: ["GET", "OPTIONS"],
+	}),
+);
 app.get("/.well-known/oauth-authorization-server", (c) =>
 	c.json(authorizationMetadata(new URL(c.req.url).origin)),
+);
+app.get("/.well-known/oauth-protected-resource/mcp", (c) =>
+	c.json(mcpProtectedResourceMetadata(MCP_OAUTH_ISSUER, `${new URL(c.req.url).origin}/mcp`), 200, {
+		"Cache-Control": "public, max-age=3600",
+	}),
 );
 
 app.use(
@@ -184,7 +204,11 @@ app.on(["GET", "DELETE", "PUT", "PATCH", "HEAD"], "/mcp", (c) =>
 );
 
 app.notFound(async (c) => {
-	if (c.req.path.startsWith("/api/") || c.req.path === "/mcp" || c.req.path.startsWith("/mcp/")) {
+	if (
+		c.req.path.startsWith("/api/") ||
+		c.req.path === "/mcp" ||
+		(c.req.path.startsWith("/mcp/") && c.req.path !== "/mcp/authorize")
+	) {
 		return c.json({ error: { message: "Not Found" } }, 404);
 	}
 	if (c.env.ASSETS) {
@@ -243,15 +267,45 @@ mcpApp.onError((err, c) => {
 	);
 });
 
-mcpApp.use(
-	"*",
-	cors({
-		origin: MCP_ALLOWED_ORIGINS,
-		allowMethods: ["GET", "POST", "OPTIONS"],
-		allowHeaders: MCP_ALLOWED_HEADERS,
-		exposeHeaders: MCP_EXPOSED_HEADERS,
+const mcpOAuthCors = cors({
+	origin: "*",
+	allowMethods: ["GET", "POST", "OPTIONS"],
+	allowHeaders: ["Content-Type", "Authorization", "MCP-Protocol-Version"],
+	exposeHeaders: MCP_EXPOSED_HEADERS,
+});
+const mcpProtocolCors = cors({
+	origin: MCP_ALLOWED_ORIGINS,
+	allowMethods: ["GET", "POST", "OPTIONS"],
+	allowHeaders: MCP_ALLOWED_HEADERS,
+	exposeHeaders: MCP_EXPOSED_HEADERS,
+});
+
+mcpApp.use("/.well-known/*", mcpOAuthCors);
+mcpApp.use("/oauth/*", mcpOAuthCors);
+mcpApp.use("/", mcpProtocolCors);
+mcpApp.use("/health", mcpProtocolCors);
+mcpApp.use("/account", mcpProtocolCors);
+mcpApp.use("/manifest", mcpProtocolCors);
+
+mcpApp.get("/.well-known/oauth-protected-resource", (c) =>
+	c.json(mcpProtectedResourceMetadata(new URL(c.req.url).origin), 200, {
+		"Cache-Control": "public, max-age=3600",
 	}),
 );
+
+mcpApp.get("/.well-known/oauth-protected-resource/*", (c) =>
+	c.json(mcpProtectedResourceMetadata(new URL(c.req.url).origin), 200, {
+		"Cache-Control": "public, max-age=3600",
+	}),
+);
+
+mcpApp.get("/.well-known/oauth-authorization-server", (c) =>
+	c.json(mcpAuthorizationServerMetadata(new URL(c.req.url).origin), 200, {
+		"Cache-Control": "public, max-age=3600",
+	}),
+);
+
+mcpApp.route("/oauth", mcpOAuthRoutes);
 
 mcpApp.get("/health", (c) => c.json({ ...HEALTH_STATUS, timestamp: new Date().toISOString() }));
 
@@ -302,6 +356,11 @@ export default {
 			new CLIAuthorization(env.DB, env.JWT_SECRET, "https://apple-rag.com")
 				.cleanup()
 				.catch(() => console.error("CLI authorization cleanup failed.")),
+		);
+		ctx.waitUntil(
+			new MCPOAuthService(env.DB, env.JWT_SECRET)
+				.cleanup()
+				.catch(() => console.error("MCP OAuth cleanup failed.")),
 		);
 		ctx.waitUntil(maintainUsage(env, event.scheduledTime));
 		ctx.waitUntil(runScheduledDigests(env, event.scheduledTime));
