@@ -41,8 +41,8 @@ export function buildRateLimitMessage(
 			: `${rateLimitResult.planType} plan`;
 	const guidance = !authContext.isAuthenticated
 		? channel === "cli"
-			? `Run apple-rag auth login for a free account with ${OAUTH_SUBSCRIPTION_QUOTAS.hobby.week} tool calls/week and ${OAUTH_SUBSCRIPTION_QUOTAS.hobby.minute} tool calls/minute, shared by search, browse, and fetch.`
-			: FREE_ACCESS_GUIDANCE
+			? `Run apple-rag auth login for a free account with ${OAUTH_SUBSCRIPTION_QUOTAS.hobby.week} tool calls/week and ${OAUTH_SUBSCRIPTION_QUOTAS.hobby.minute} tool calls/minute, shared by search, browse, and fetch. Need more capacity? ${PRO_UPGRADE_GUIDANCE}`
+			: `${FREE_ACCESS_GUIDANCE} Need more capacity? ${PRO_UPGRADE_GUIDANCE}`
 		: rateLimitResult.planType === "hobby"
 			? PRO_UPGRADE_GUIDANCE
 			: "";

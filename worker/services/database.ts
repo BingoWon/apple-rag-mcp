@@ -561,15 +561,9 @@ export class DatabaseService {
 			sql.begin(async (tx) => {
 				await tx`SET LOCAL lock_timeout = '2s'`;
 				await tx`SELECT pg_advisory_xact_lock(782641)`;
-				// Official Apple non-DocC pages (App Store Connect Help, Guidelines) rarely change;
-				// cache them for 7 days while keeping third-party pages at 24h and errors at 5m.
-				const ttl =
-					page.status !== 200
-						? 300
-						: page.source === "apple" &&
-								(page.provider === "apple_http" || page.provider === "apple_json")
-							? 604_800
-							: 86_400;
+				// Official Apple pages (Help, Guidelines, Support, Forums, PDFs) rarely change;
+				// cache all successful Apple reads for 7 days while keeping third-party pages at 24h and errors at 5m.
+				const ttl = page.status !== 200 ? 300 : page.source === "apple" ? 604_800 : 86_400;
 				await tx`DELETE FROM web_page_cache WHERE expires_at <= now()`;
 				await tx`DELETE FROM web_page_aliases WHERE expires_at <= now()`;
 				await tx`INSERT INTO web_page_cache (url, result, expires_at, fetched_at)

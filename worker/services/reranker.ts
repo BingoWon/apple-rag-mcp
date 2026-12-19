@@ -62,10 +62,10 @@ const JEV_PROVIDERS = [
 	{
 		name: "typesafe",
 		key: "TYPESAFE_API_KEY",
-		model: "jev-latest",
+		model: "jev-1.16.0",
 		endpoint: "https://api.typesafe.ai/v1/systemone",
 	},
-	{ ...ZENMUX, model: "typesafe/jev-1.14" },
+	{ ...ZENMUX, model: "typesafe/jev-1.16" },
 ] as const;
 type DecisionProvider = (typeof JEV_PROVIDERS | typeof MICROSOFT_ROUTE)[number];
 class JevRegionDenied extends ModelRequestError {}
@@ -293,6 +293,12 @@ export class RerankerService {
 		let data: DecisionResponse | null = null;
 		let httpStatus: number | undefined;
 		let attemptOutcome = "success";
+		const matchesExpectedModel = (returned: unknown): returned is string => {
+			if (typeof returned !== "string" || !returned.trim()) return false;
+			if (provider.name === "typesafe") return returned.startsWith("jev-");
+			if (provider.model === MICROSOFT_DECISION_MODEL) return returned === provider.model;
+			return returned === provider.model || returned.startsWith(`${provider.model}.`);
+		};
 		try {
 			const response = await fetch(provider.endpoint, {
 				method: "POST",
@@ -331,6 +337,12 @@ export class RerankerService {
 			}
 			throw error;
 		} finally {
+			const recordedModel =
+				provider.model === MICROSOFT_DECISION_MODEL
+					? provider.model
+					: matchesExpectedModel(data?.model)
+						? data.model
+						: provider.model;
 			this.recordUsage?.({
 				...pricedModelUsage(
 					provider.model === MICROSOFT_DECISION_MODEL ? "reranking" : "jev",
@@ -338,19 +350,14 @@ export class RerankerService {
 					"USD",
 					42,
 				),
-				model: provider.model,
+				model: recordedModel,
 				provider: provider.name,
 				elapsedMs: Date.now() - startedAt,
 				attemptOutcome,
 				httpStatus: attemptOutcome === "http_error" ? httpStatus : undefined,
 			});
 		}
-		if (
-			typeof data?.model !== "string" ||
-			(provider.name === "typesafe"
-				? !data.model.startsWith("jev-")
-				: data.model !== provider.model)
-		) {
+		if (!matchesExpectedModel(data?.model)) {
 			throw new Error("Unexpected decision model in response");
 		}
 		const scores = Object.keys(payload.questions).map((id) => {
