@@ -675,7 +675,7 @@ app.openapi(statsRoute, async (c) => {
 					ROUND(AVG(top1_score), 3) AS avg_top1_score,
 					SUM(CASE WHEN top1_score IS NOT NULL AND top1_score < 1.5 THEN 1 ELSE 0 END) AS low_score_searches,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.quota') AS REAL) END)) AS quota_ms,
-					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.db') AS REAL) END)) AS db_ms,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(COALESCE(json_extract(timing_ms, '$.kw'), json_extract(timing_ms, '$.db')) AS REAL) END)) AS db_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.embed') AS REAL) END)) AS embed_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.vec') AS REAL) END)) AS vec_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.rerank') AS REAL) END)) AS rerank_ms
