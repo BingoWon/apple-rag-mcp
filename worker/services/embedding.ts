@@ -19,14 +19,15 @@ import {
 import { type EmbeddingAttempt, type ModelUsageEvent, pricedModelUsage } from "./model-usage.js";
 
 const EMBEDDING_PRICE_NANOS = { USD: 20, CNY: 140 } as const;
-const DIMENSIONS = 2560;
+export const EMBEDDING_DIMENSIONS = 2560;
+const DIMENSIONS = EMBEDDING_DIMENSIONS;
 const ROUND_TIMEOUTS_MS = [2_500, 3_500] as const;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const PERMANENT_ERROR_COOLDOWN_MS = 30 * 60_000;
 const TOTAL_TIMEOUT_MS = 9_000;
 const FINAL_ATTEMPT_RESERVE_MS = 2_500;
-const DEFAULT_HEDGE_DELAY_MS = 500;
-const DEFAULT_SELF_HEDGE_DELAY_MS = 900;
+const DEFAULT_HEDGE_DELAY_MS = 1_200;
+const DEFAULT_SELF_HEDGE_DELAY_MS = 1_400;
 const EMBEDDING_CACHE_TTL_SECONDS = 86_400;
 
 function embeddingCircuitId(provider: Provider): CircuitProviderId {
@@ -41,18 +42,19 @@ export function embeddingUsage(
 }
 
 export const DEEPINFRA_EMBEDDINGS_URL = `${DEEPINFRA_CONFIG.BASE_URL}/v1/openai/embeddings`;
+export const SILICONFLOW_EMBEDDINGS_URL = "https://api.siliconflow.cn/v1/embeddings";
 const PROVIDERS = [
+	{
+		name: "SiliconFlow",
+		key: "SILICONFLOW_API_KEY",
+		url: SILICONFLOW_EMBEDDINGS_URL,
+		currency: "CNY",
+	},
 	{
 		name: "DeepInfra",
 		key: "DEEPINFRA_API_KEY",
 		url: DEEPINFRA_EMBEDDINGS_URL,
 		currency: "USD",
-	},
-	{
-		name: "SiliconFlow",
-		key: "SILICONFLOW_API_KEY",
-		url: "https://api.siliconflow.cn/v1/embeddings",
-		currency: "CNY",
 	},
 ] as const;
 type Provider = (typeof PROVIDERS)[number];

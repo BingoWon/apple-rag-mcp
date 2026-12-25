@@ -5,7 +5,7 @@ import { ContentProcessor } from "./ContentProcessor.js";
 import { createRemovedDocChange, detectDocumentChange, parseRawJson } from "./change-detector.js";
 import { classifyFailure, type Observation } from "./collection-batch";
 import { docLayout } from "./doc-layout";
-import { createEmbeddings } from "./EmbeddingProvider.js";
+import { type CollectorEmbeddingCredentials, createEmbeddings } from "./EmbeddingProvider.js";
 import type { SubtitleProgress } from "./hls-subtitles";
 import type { PostgreSQLManager } from "./PostgreSQLManager.js";
 import type { BatchConfig, BatchResult, DatabaseRecord, DocumentContent } from "./types/index.js";
@@ -24,7 +24,7 @@ class AppleDocCollector {
 	private readonly contentProcessor = new ContentProcessor();
 	constructor(
 		private readonly dbManager: PostgreSQLManager,
-		private readonly apiKey: string,
+		private readonly apiKey: CollectorEmbeddingCredentials,
 		private readonly config: BatchConfig,
 		private readonly recordUsage?: ModelUsageRecorder,
 	) {}

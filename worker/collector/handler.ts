@@ -110,7 +110,12 @@ async function processAppleContent(
 		});
 
 	const dbManager = new PostgreSQLManager(createClient);
-	const collector = new AppleDocCollector(dbManager, env.DEEPINFRA_API_KEY, config, recordUsage);
+	const collector = new AppleDocCollector(
+		dbManager,
+		{ siliconFlowApiKey: env.SILICONFLOW_API_KEY, deepInfraApiKey: env.DEEPINFRA_API_KEY },
+		config,
+		recordUsage,
+	);
 
 	try {
 		// Preflight check absorbs short blips via retry and short-circuits cleanly on sustained VPS outages.
