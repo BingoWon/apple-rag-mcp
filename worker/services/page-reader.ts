@@ -7,6 +7,12 @@ import type { DatabaseService, PageResult } from "../services/types.js";
 import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
 import { extractHtmlMarkdown } from "../shared/html-markdown.js";
 import { logger } from "../shared/logger.js";
+import {
+	isFatalProviderStatus,
+	isProviderCircuitOpen,
+	loadOpenCircuits,
+	tripProviderCircuit,
+} from "../shared/provider-circuit.js";
 import { readText } from "../shared/read-text.js";
 import type { RequestTiming } from "../shared/timing.js";
 import type { Env } from "../shared/types.js";
@@ -75,7 +81,8 @@ const APPLE_FETCH_HEADERS = {
 export class PageReader {
 	constructor(
 		private readonly database: DatabaseService,
-		private readonly env: Pick<Env, "FIRECRAWL_API_KEY" | "FIRECRAWL_DAILY_LIMIT">,
+		private readonly env: Pick<Env, "FIRECRAWL_API_KEY" | "FIRECRAWL_DAILY_LIMIT"> &
+			Partial<Pick<Env, "DB" | "TELEGRAM_ALERT_BOT_URL">>,
 		private readonly ctx?: WaitUntilContext,
 	) {}
 
@@ -366,6 +373,25 @@ export class PageReader {
 			baseLimit > 0 && (planType === "pro" || planType === "enterprise")
 				? Math.max(baseLimit * 4, 100)
 				: baseLimit;
+		const openCircuits = await loadOpenCircuits(this.env.DB, this.ctx);
+		if (
+			await isProviderCircuitOpen(
+				openCircuits,
+				"fetch:firecrawl",
+				this.env.FIRECRAWL_API_KEY,
+				this.env.DB,
+				this.ctx,
+			)
+		) {
+			throw new PageReadError(
+				"PROVIDER_UNAVAILABLE",
+				"The webpage reading provider is temporarily unavailable.",
+				503,
+				"failed",
+				url,
+				"firecrawl",
+			);
+		}
 		if (!(await this.database.reserveWebFetch(effectiveLimit)))
 			throw new PageReadError(
 				"PROVIDER_BUDGET_EXCEEDED",
@@ -397,7 +423,18 @@ export class PageReader {
 			}),
 		});
 		if (!response.ok) {
-			await response.body?.cancel();
+			if (isFatalProviderStatus(response.status)) {
+				const detail = (await response.text().catch(() => "")).slice(0, 200);
+				await tripProviderCircuit(this.env.DB, this.ctx, {
+					provider: "fetch:firecrawl",
+					httpStatus: response.status,
+					detail,
+					apiKey: this.env.FIRECRAWL_API_KEY,
+					alertUrl: this.env.TELEGRAM_ALERT_BOT_URL,
+				});
+			} else {
+				await response.body?.cancel();
+			}
 			throw new PageReadError(
 				response.status === 429 || response.status === 402
 					? "PROVIDER_RATE_LIMITED"

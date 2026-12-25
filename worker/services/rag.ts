@@ -99,6 +99,7 @@ export class RAGService {
 			},
 			usage.record,
 			trace.country,
+			this.ctx,
 		);
 		let result: RAGResult | undefined;
 		let fatalError: unknown;

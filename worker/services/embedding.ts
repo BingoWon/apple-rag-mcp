@@ -1,4 +1,12 @@
 import { readEdgeVector, writeEdgeVector } from "../shared/edge-cache.js";
+import {
+	type CircuitProviderId,
+	isFatalProviderStatus,
+	isProviderCircuitOpen,
+	loadOpenCircuits,
+	resetProviderCircuitCache,
+	tripProviderCircuit,
+} from "../shared/provider-circuit.js";
 import type { Env } from "../shared/types.js";
 import type { WaitUntilContext } from "./d1-utils.js";
 import {
@@ -21,8 +29,8 @@ const DEFAULT_HEDGE_DELAY_MS = 500;
 const DEFAULT_SELF_HEDGE_DELAY_MS = 900;
 const EMBEDDING_CACHE_TTL_SECONDS = 86_400;
 
-function isFatalAuthOrBillingStatus(status?: number | null): boolean {
-	return status === 401 || status === 402 || status === 403;
+function embeddingCircuitId(provider: Provider): CircuitProviderId {
+	return provider.name === "DeepInfra" ? "embedding:DeepInfra" : "embedding:SiliconFlow";
 }
 
 export function embeddingUsage(
@@ -76,6 +84,7 @@ const providerCooldownUntil = new Map<Provider["name"], number>();
 
 export function resetEmbeddingProviderHealth(): void {
 	providerCooldownUntil.clear();
+	resetProviderCircuitCache();
 }
 
 function decodeEmbeddingValues(raw: unknown): number[] {
@@ -140,7 +149,8 @@ export class EmbeddingService {
 	lastProvider?: string;
 
 	constructor(
-		private readonly env: Pick<Env, Provider["key"]>,
+		private readonly env: Pick<Env, Provider["key"]> &
+			Partial<Pick<Env, "DB" | "TELEGRAM_ALERT_BOT_URL">>,
 		private readonly recordAttempt: (usage: ModelUsageEvent, attempt: EmbeddingAttempt) => void,
 		private readonly requestId?: string,
 		private readonly ctx?: WaitUntilContext,
@@ -227,6 +237,15 @@ export class EmbeddingService {
 							provider.name,
 							Math.max(providerCooldownUntil.get(provider.name) ?? 0, until),
 						);
+					if (isFatalProviderStatus(error.status)) {
+						await tripProviderCircuit(this.env.DB, this.ctx, {
+							provider: embeddingCircuitId(provider),
+							httpStatus: error.status,
+							detail: event.detail,
+							apiKey,
+							alertUrl: this.env.TELEGRAM_ALERT_BOT_URL,
+						});
+					}
 				}
 			}
 			return {
@@ -263,12 +282,30 @@ export class EmbeddingService {
 			return cached;
 		}
 
+		const openCircuits = await loadOpenCircuits(this.env.DB, this.ctx);
+		const circuitOpen = new Set<Provider["name"]>();
+		for (const provider of configured) {
+			if (
+				await isProviderCircuitOpen(
+					openCircuits,
+					embeddingCircuitId(provider),
+					this.env[provider.key],
+					this.env.DB,
+					this.ctx,
+				)
+			) {
+				circuitOpen.add(provider.name);
+			}
+		}
+
 		const finishBy = Date.now() + TOTAL_TIMEOUT_MS;
 		const baseBudget = modelTimeout(TOTAL_TIMEOUT_MS, signal);
 		const budget = deadlineSignal ? AbortSignal.any([baseBudget, deadlineSignal]) : baseBudget;
 		const rejected = new Set<Provider>();
 		const eligible = (p: Provider) =>
-			!rejected.has(p) && Date.now() >= (providerCooldownUntil.get(p.name) ?? 0);
+			!rejected.has(p) &&
+			!circuitOpen.has(p.name) &&
+			Date.now() >= (providerCooldownUntil.get(p.name) ?? 0);
 		let attempts = 0;
 		let fallbackNotified = false;
 		let lastError = new Error("All embedding providers are cooling down");
@@ -438,7 +475,7 @@ export class EmbeddingService {
 							!race.hedged &&
 							race.hedgeFailed &&
 							!race.hedgeFailed.superseded &&
-							isFatalAuthOrBillingStatus(race.hedgeFailed.event.http_status)
+							isFatalProviderStatus(race.hedgeFailed.event.http_status)
 						) {
 							this.emitAttempt(race.hedgeFailed.usage, race.hedgeFailed.event);
 						}

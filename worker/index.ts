@@ -33,6 +33,7 @@ import { runScheduledDigests } from "./services/doc-digest.js";
 import { createServices } from "./services/index.js";
 import { maintainUsage } from "./services/usage-retention";
 import { setGlobalAlertUrl } from "./shared/logger.js";
+import { probeOpenProviderCircuits } from "./shared/provider-circuit.js";
 import type { Env } from "./shared/types.js";
 import { sitePage } from "./site-pages.js";
 
@@ -376,6 +377,14 @@ export default {
 		);
 		ctx.waitUntil(maintainUsage(env, event.scheduledTime));
 		ctx.waitUntil(runScheduledDigests(env, event.scheduledTime));
+		ctx.waitUntil(
+			probeOpenProviderCircuits(env, { now: event.scheduledTime }).catch((err) =>
+				console.error(
+					"Provider circuit probe failed:",
+					err instanceof Error ? err.message : String(err),
+				),
+			),
+		);
 		await handleScheduled(env);
 	},
 };

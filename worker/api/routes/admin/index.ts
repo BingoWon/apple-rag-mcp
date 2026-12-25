@@ -8,6 +8,12 @@ import { handleScheduled } from "../../../collector/handler.js";
 import { closedWindow } from "../../../services/digest-window";
 import { generateDocDigest } from "../../../services/doc-digest";
 import { openReportDatabase } from "../../../shared/postgres-client";
+import {
+	type CircuitProviderId,
+	clearProviderCircuit,
+	listOpenProviderCircuits,
+	probeOpenProviderCircuits,
+} from "../../../shared/provider-circuit.js";
 import { logger } from "../../utils/logger.js";
 import { createOpenAPIApp } from "../../utils/openapi";
 import authorizedIPsAdmin from "./authorized-ips";
@@ -101,6 +107,57 @@ app.post("/updates/generate-digest", async (c) => {
 	} finally {
 		await sql.end().catch(() => {});
 	}
+});
+
+app.get("/circuits", async (c) => {
+	const open = await listOpenProviderCircuits(c.env.DB);
+	return c.json({ success: true, data: { open } });
+});
+
+const circuitActionSchema = z.strictObject({
+	provider: z
+		.enum([
+			"embedding:DeepInfra",
+			"embedding:SiliconFlow",
+			"rerank:typesafe",
+			"rerank:zenmux",
+			"rerank:deepinfra",
+			"fetch:firecrawl",
+		])
+		.optional(),
+	action: z.enum(["probe", "reset"]).default("probe"),
+});
+
+app.post("/circuits/probe", async (c) => {
+	const raw = await c.req.json().catch(() => ({}));
+	const parsed = circuitActionSchema.safeParse(raw ?? {});
+	if (!parsed.success) {
+		return c.json(
+			{ success: false, error: { code: "INVALID_REQUEST", message: "Invalid circuit action." } },
+			400,
+		);
+	}
+	if (parsed.data.action === "reset") {
+		if (!parsed.data.provider) {
+			return c.json(
+				{
+					success: false,
+					error: { code: "INVALID_REQUEST", message: "Specify provider to reset." },
+				},
+				400,
+			);
+		}
+		await clearProviderCircuit(c.env.DB, parsed.data.provider as CircuitProviderId);
+		return c.json({
+			success: true,
+			data: { action: "reset", provider: parsed.data.provider },
+		});
+	}
+	const results = await probeOpenProviderCircuits(c.env, {
+		force: true,
+		provider: parsed.data.provider as CircuitProviderId | undefined,
+	});
+	return c.json({ success: true, data: { results } });
 });
 
 export default app;

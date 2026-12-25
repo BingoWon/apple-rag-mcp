@@ -1,5 +1,13 @@
+import type { WaitUntilContext } from "../services/d1-utils.js";
 import type { ModelAlertReporter } from "../services/model-alerts.js";
 import { logger } from "../shared/logger.js";
+import {
+	type CircuitProviderId,
+	isFatalProviderStatus,
+	isProviderCircuitOpen,
+	loadOpenCircuits,
+	tripProviderCircuit,
+} from "../shared/provider-circuit.js";
 import type { Env } from "../shared/types.js";
 import {
 	DEEPINFRA_CONFIG,
@@ -106,10 +114,12 @@ function excerpt(content: string, query: string, bytes: number): string {
 
 export class RerankerService {
 	constructor(
-		private readonly env: Pick<Env, "DEEPINFRA_API_KEY" | "TYPESAFE_API_KEY" | "ZENMUX_API_KEY">,
+		private readonly env: Pick<Env, "DEEPINFRA_API_KEY" | "TYPESAFE_API_KEY" | "ZENMUX_API_KEY"> &
+			Partial<Pick<Env, "DB" | "TELEGRAM_ALERT_BOT_URL">>,
 		private readonly reportFailure: ModelAlertReporter,
 		private readonly recordUsage?: ModelUsageRecorder,
 		private readonly visitorCountry?: string,
+		private readonly ctx?: WaitUntilContext,
 	) {}
 
 	async rerank(
@@ -140,11 +150,22 @@ export class RerankerService {
 		const regionDirect = country !== undefined && MICROSOFT_DECISION_COUNTRIES.has(country);
 
 		const queue: DecisionProvider[] = regionDirect ? [...MICROSOFT_ROUTE] : [...JEV_PROVIDERS];
+		const openCircuits = await loadOpenCircuits(this.env.DB, this.ctx);
+		const skippedByCircuit: DecisionProvider[] = [];
 		let regionDenied = false;
 		for (let index = 0; index < queue.length; index++) {
 			const provider = queue[index];
 			const key = this.env[provider.key];
 			if (!regionDirect && provider.name === "zenmux" && !key) continue;
+			const circuitId: CircuitProviderId =
+				provider.name === "typesafe" ? "rerank:typesafe" : "rerank:zenmux";
+			if (
+				key &&
+				(await isProviderCircuitOpen(openCircuits, circuitId, key, this.env.DB, this.ctx))
+			) {
+				skippedByCircuit.push(provider);
+				continue;
+			}
 			ids = "";
 			try {
 				if (!key) throw new ModelRequestError(`${provider.key} is not configured`, false);
@@ -159,8 +180,13 @@ export class RerankerService {
 						`TypeSafe: ${primary.error.message} ${primary.ids}\nRanking: ZenMux ${response.model} ${ids}`,
 					);
 				}
+				const reason = regionDenied
+					? " reason=region_denied"
+					: skippedByCircuit.length > 0
+						? " reason=circuit_bypass"
+						: "";
 				logger.info(
-					`[RERANK] provider=${provider.name} model=${response.model}${regionDenied ? " reason=region_denied" : ""} candidates=${input.documents.length} elapsed_ms=${Date.now() - started}`,
+					`[RERANK] provider=${provider.name} model=${response.model}${reason} candidates=${input.documents.length} elapsed_ms=${Date.now() - started}`,
 				);
 				return ranked;
 			} catch (error) {
@@ -172,40 +198,79 @@ export class RerankerService {
 					regionDenied = true;
 					// Skip ZenMux Jev (same upstream region denial) and recover via Microsoft Decision.
 					queue.splice(index + 1, queue.length - (index + 1), MICROSOFT_PROVIDER);
+				} else if (error instanceof ModelRequestError && isFatalProviderStatus(error.status)) {
+					await tripProviderCircuit(this.env.DB, this.ctx, {
+						provider: circuitId,
+						httpStatus: error.status,
+						detail: failure.message,
+						apiKey: key,
+						alertUrl: this.env.TELEGRAM_ALERT_BOT_URL,
+					});
 				}
 			}
 		}
 
-		const family = failures.some((f) => f.provider === MICROSOFT_PROVIDER)
-			? regionDirect
-				? "Microsoft Decision"
-				: "Jev and Microsoft Decision"
-			: "Jev";
-		const failureSummary = failures
-			.map(({ provider, error, ids }) =>
-				`${provider.name} (${provider.model}): ${error.message} ${ids}`.trimEnd(),
-			)
-			.join("\n");
-		const failureKey = failures
-			.map(({ provider, error }) => `${provider.model}:${this.signature(error)}`)
-			.join(":");
+		const family =
+			failures.some((f) => f.provider === MICROSOFT_PROVIDER) ||
+			skippedByCircuit.some((p) => p === MICROSOFT_PROVIDER)
+				? regionDirect
+					? "Microsoft Decision"
+					: "Jev and Microsoft Decision"
+				: "Jev";
+		const failureSummary =
+			[
+				...skippedByCircuit.map(
+					(provider) => `${provider.name} (${provider.model}): skipped (circuit open)`,
+				),
+				...failures.map(({ provider, error, ids }) =>
+					`${provider.name} (${provider.model}): ${error.message} ${ids}`.trimEnd(),
+				),
+			].join("\n") || "no decision provider available";
+		const failureKey =
+			[
+				...skippedByCircuit.map((provider) => `${provider.model}:circuit_open`),
+				...failures.map(({ provider, error }) => `${provider.model}:${this.signature(error)}`),
+			].join(":") || "none";
 		ids = "";
 		try {
+			if (
+				this.env.DEEPINFRA_API_KEY &&
+				(await isProviderCircuitOpen(
+					openCircuits,
+					"rerank:deepinfra",
+					this.env.DEEPINFRA_API_KEY,
+					this.env.DB,
+					this.ctx,
+				))
+			) {
+				throw new ModelRequestError("Qwen3-Reranker-8B skipped (circuit open)", false);
+			}
 			const response = await this.qwenScores(input, captureIds, signal);
 			signal?.throwIfAborted();
 			const ranked = this.processResponse(response, input);
-			this.reportFailure(
-				`rerank:${family}:${failureKey}:recovered`,
-				`${family} failed: ${failureSummary}\nFallback Qwen3-Reranker-8B succeeded. ${ids}`,
-			);
+			if (failures.length > 0) {
+				this.reportFailure(
+					`rerank:${family}:${failureKey}:recovered`,
+					`${family} failed: ${failureSummary}\nFallback Qwen3-Reranker-8B succeeded. ${ids}`,
+				);
+			}
 			logger.info(
-				`[RERANK] provider=deepinfra model=${DEEPINFRA_CONFIG.RERANKER_MODEL} reason=provider_failure elapsed_ms=${Date.now() - started}`,
+				`[RERANK] provider=deepinfra model=${DEEPINFRA_CONFIG.RERANKER_MODEL} reason=${failures.length > 0 ? "provider_failure" : "circuit_bypass"} elapsed_ms=${Date.now() - started}`,
 			);
 			input.onFallback?.("RERANKER_FALLBACK");
 			return ranked;
 		} catch (error) {
 			signal?.throwIfAborted();
 			const backupError = this.safeError(error);
+			if (error instanceof ModelRequestError && isFatalProviderStatus(error.status)) {
+				await tripProviderCircuit(this.env.DB, this.ctx, {
+					provider: "rerank:deepinfra",
+					httpStatus: error.status,
+					detail: backupError.message,
+					apiKey: this.env.DEEPINFRA_API_KEY,
+					alertUrl: this.env.TELEGRAM_ALERT_BOT_URL,
+				});
+			}
 			const context = `${family} failed: ${failureSummary}`;
 			const message = `${context}\nQwen3-Reranker-8B failed: ${backupError.message} ${ids}\nSearch will use the original candidate order.`;
 			this.reportFailure(
