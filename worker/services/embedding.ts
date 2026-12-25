@@ -12,13 +12,18 @@ import { type EmbeddingAttempt, type ModelUsageEvent, pricedModelUsage } from ".
 
 const EMBEDDING_PRICE_NANOS = { USD: 20, CNY: 140 } as const;
 const DIMENSIONS = 2560;
-const ROUND_TIMEOUTS_MS = [4_500, 5_500] as const;
+const ROUND_TIMEOUTS_MS = [2_500, 3_500] as const;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
-const PERMANENT_ERROR_COOLDOWN_MS = 5 * 60_000;
-const TOTAL_TIMEOUT_MS = 16_000;
-const FINAL_ATTEMPT_RESERVE_MS = 3_000;
+const PERMANENT_ERROR_COOLDOWN_MS = 30 * 60_000;
+const TOTAL_TIMEOUT_MS = 9_000;
+const FINAL_ATTEMPT_RESERVE_MS = 2_500;
 const DEFAULT_HEDGE_DELAY_MS = 500;
+const DEFAULT_SELF_HEDGE_DELAY_MS = 900;
 const EMBEDDING_CACHE_TTL_SECONDS = 86_400;
+
+function isFatalAuthOrBillingStatus(status?: number | null): boolean {
+	return status === 401 || status === 402 || status === 403;
+}
 
 export function embeddingUsage(
 	inputTokens: unknown,
@@ -140,6 +145,7 @@ export class EmbeddingService {
 		private readonly requestId?: string,
 		private readonly ctx?: WaitUntilContext,
 		private readonly hedgeDelayMs = DEFAULT_HEDGE_DELAY_MS,
+		private readonly selfHedgeDelayMs = DEFAULT_SELF_HEDGE_DELAY_MS,
 	) {}
 
 	private emitAttempt(usage: ModelUsageEvent, event: EmbeddingAttempt): void {
@@ -237,10 +243,12 @@ export class EmbeddingService {
 		text: string,
 		signal?: AbortSignal,
 		onFallback?: (reason: string) => void,
+		deadlineSignal?: AbortSignal,
 	): Promise<number[]> {
 		this.cacheHit = false;
 		this.lastProvider = undefined;
 		signal?.throwIfAborted();
+		deadlineSignal?.throwIfAborted();
 		const input = text?.trim();
 		if (!input) throw new Error("Text cannot be empty for embedding generation");
 
@@ -256,7 +264,8 @@ export class EmbeddingService {
 		}
 
 		const finishBy = Date.now() + TOTAL_TIMEOUT_MS;
-		const budget = modelTimeout(TOTAL_TIMEOUT_MS, signal);
+		const baseBudget = modelTimeout(TOTAL_TIMEOUT_MS, signal);
+		const budget = deadlineSignal ? AbortSignal.any([baseBudget, deadlineSignal]) : baseBudget;
 		const rejected = new Set<Provider>();
 		const eligible = (p: Provider) =>
 			!rejected.has(p) && Date.now() >= (providerCooldownUntil.get(p.name) ?? 0);
@@ -266,21 +275,27 @@ export class EmbeddingService {
 
 		for (const [round, limit] of ROUND_TIMEOUTS_MS.entries()) {
 			let startIndex = 0;
-			// Round 1 staggered hedging: start primary immediately; if still pending after
-			// hedgeDelayMs, race backup in parallel and abort the losing in-flight request.
-			if (
+			// Round 1 staggered hedging:
+			// - If a healthy backup provider is available, hedge across providers after hedgeDelayMs.
+			// - If the backup is unavailable/cooling down (e.g. HTTP 402), hedge against a sibling
+			//   replica on the primary provider after selfHedgeDelayMs to escape GPU tail stragglers.
+			const primary = configured[0];
+			const secondary = configured[1];
+			const crossProviderHedge =
 				round === 0 &&
-				configured.length >= 2 &&
+				Boolean(secondary) &&
 				this.hedgeDelayMs > 0 &&
-				eligible(configured[0]) &&
-				eligible(configured[1])
-			) {
-				const primary = configured[0];
-				const secondary = configured[1];
+				eligible(primary) &&
+				eligible(secondary);
+			const sameProviderHedge =
+				round === 0 && !crossProviderHedge && this.selfHedgeDelayMs > 0 && eligible(primary);
+			if (crossProviderHedge || sameProviderHedge) {
+				const hedgeProvider = crossProviderHedge ? secondary : primary;
+				const activeHedgeDelayMs = crossProviderHedge ? this.hedgeDelayMs : this.selfHedgeDelayMs;
 				const primaryKey = this.env[primary.key];
-				const secondaryKey = this.env[secondary.key];
+				const hedgeKey = this.env[hedgeProvider.key];
 				const remaining = finishBy - Date.now();
-				if (primaryKey && secondaryKey && !budget.aborted && remaining > 0) {
+				if (primaryKey && hedgeKey && !budget.aborted && remaining > 0) {
 					const primaryTimeoutMs = Math.min(limit, Math.max(remaining, Math.ceil(remaining / 2)));
 					const primaryCancel = new AbortController();
 					const primaryPromise = this.runAttempt(
@@ -308,6 +323,7 @@ export class EmbeddingService {
 								hedged: boolean;
 								outcome: Extract<AttemptOutcome, { ok: true }>;
 								primaryFailed?: Extract<AttemptOutcome, { ok: false }>;
+								hedgeFailed?: Extract<AttemptOutcome, { ok: false }>;
 						  }
 						| {
 								won: false;
@@ -336,6 +352,7 @@ export class EmbeddingService {
 								hedged,
 								outcome,
 								primaryFailed: primaryOutcome,
+								hedgeFailed: hedgeOutcome,
 							});
 						};
 
@@ -359,14 +376,14 @@ export class EmbeddingService {
 							maybeLose();
 						});
 
-						if (remaining > this.hedgeDelayMs) {
+						if (remaining > activeHedgeDelayMs) {
 							hedgeTimer = setTimeout(() => {
 								if (
 									settled ||
 									primaryOutcome ||
 									budget.aborted ||
 									signal?.aborted ||
-									!eligible(secondary)
+									!eligible(hedgeProvider)
 								)
 									return;
 								const hedgeRemaining = finishBy - Date.now();
@@ -378,8 +395,8 @@ export class EmbeddingService {
 									Math.max(hedgeRemaining, Math.ceil(hedgeRemaining / 2)),
 								);
 								hedgePromise = this.runAttempt(
-									secondary,
-									secondaryKey,
+									hedgeProvider,
+									hedgeKey,
 									input,
 									hedgeTimeoutMs,
 									++attempts,
@@ -390,7 +407,7 @@ export class EmbeddingService {
 								);
 								void hedgePromise.then((res) => {
 									if (res.ok) {
-										win(secondary, true, res);
+										win(hedgeProvider, true, res);
 										return;
 									}
 									hedgeOutcome = res;
@@ -403,17 +420,27 @@ export class EmbeddingService {
 									}
 									maybeLose();
 								});
-							}, this.hedgeDelayMs);
+							}, activeHedgeDelayMs);
 						}
 					});
 
 					if (race.won) {
 						if (race.primaryFailed) {
 							this.emitAttempt(race.primaryFailed.usage, race.primaryFailed.event);
-							if (!fallbackNotified) {
+							if (crossProviderHedge && !fallbackNotified) {
 								fallbackNotified = true;
 								onFallback?.("EMBEDDING_FALLBACK");
 							}
+						}
+						// Surface fatal auth/billing failures (e.g. backup HTTP 402 insufficient balance)
+						// even when the primary provider eventually wins, so alerts fire immediately.
+						if (
+							!race.hedged &&
+							race.hedgeFailed &&
+							!race.hedgeFailed.superseded &&
+							isFatalAuthOrBillingStatus(race.hedgeFailed.event.http_status)
+						) {
+							this.emitAttempt(race.hedgeFailed.usage, race.hedgeFailed.event);
 						}
 						this.emitAttempt(race.outcome.usage, race.outcome.event);
 						const loser = race.hedged ? primaryPromise : hedgePromise;
@@ -429,7 +456,7 @@ export class EmbeddingService {
 
 					this.emitAttempt(race.primaryOutcome.usage, race.primaryOutcome.event);
 					if (race.hedgeOutcome) {
-						if (!fallbackNotified) {
+						if (crossProviderHedge && !fallbackNotified) {
 							fallbackNotified = true;
 							onFallback?.("EMBEDDING_FALLBACK");
 						}
@@ -440,8 +467,8 @@ export class EmbeddingService {
 						? race.hedgeOutcome.error
 						: race.primaryOutcome.error;
 					lastError = latestError instanceof Error ? latestError : new Error(String(latestError));
-					// Skip primary (already tried), and skip secondary too if the hedge already ran in round 1.
-					startIndex = race.hedgeOutcome ? 2 : 1;
+					// Skip primary (already tried), and skip secondary too if cross-provider hedge already ran.
+					startIndex = crossProviderHedge && race.hedgeOutcome ? 2 : 1;
 				}
 			}
 

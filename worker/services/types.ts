@@ -98,6 +98,7 @@ export interface EmbeddingService {
 		text: string,
 		signal?: AbortSignal,
 		onFallback?: (reason: string) => void,
+		deadlineSignal?: AbortSignal,
 	): Promise<number[]>;
 }
 

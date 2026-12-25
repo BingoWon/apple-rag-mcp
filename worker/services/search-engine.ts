@@ -16,11 +16,14 @@ export interface SearchEngineResult {
 	degradations: string[];
 }
 
+const DEFAULT_SEMANTIC_FALLBACK_DEADLINE_MS = 3_200;
+
 export class SearchEngine {
 	constructor(
 		private database: DatabaseService,
 		private embedding: EmbeddingService,
 		private reranker: RerankerService,
+		private semanticFallbackDeadlineMs = DEFAULT_SEMANTIC_FALLBACK_DEADLINE_MS,
 	) {}
 
 	/**
@@ -35,10 +38,60 @@ export class SearchEngine {
 			degradations.push(reason);
 		};
 
+		const searchStart = Date.now();
+		const semanticDeadline = new AbortController();
+		let semanticSettled = false;
+		let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+		const clearFallbackTimer = () => {
+			if (fallbackTimer !== undefined) {
+				clearTimeout(fallbackTimer);
+				fallbackTimer = undefined;
+			}
+		};
+
+		const semanticPromise = this.getSemanticCandidates(
+			query,
+			candidateCount,
+			signal,
+			onFallback,
+			timing,
+			semanticDeadline.signal,
+		).finally(() => {
+			semanticSettled = true;
+			clearFallbackTimer();
+		});
+
+		// When lexical/exact-symbol search already returned enough candidates, cap how long
+		// a degraded embedding provider may stall the request before proceeding to reranking.
+		const keywordPromise = this.getKeywordCandidates(query, candidateCount, timing).then(
+			(results) => {
+				if (
+					!semanticSettled &&
+					results.length >= resultCount &&
+					this.semanticFallbackDeadlineMs > 0 &&
+					!semanticDeadline.signal.aborted &&
+					!signal?.aborted
+				) {
+					const remaining = this.semanticFallbackDeadlineMs - (Date.now() - searchStart);
+					const trigger = () => {
+						if (!semanticSettled && !semanticDeadline.signal.aborted && !signal?.aborted) {
+							semanticDeadline.abort(
+								new DOMException("Semantic search fallback deadline exceeded", "TimeoutError"),
+							);
+						}
+					};
+					if (remaining <= 0) trigger();
+					else fallbackTimer = setTimeout(trigger, remaining);
+				}
+				return results;
+			},
+		);
+
 		const [semanticOutcome, keywordOutcome] = await Promise.allSettled([
-			this.getSemanticCandidates(query, candidateCount, signal, onFallback, timing),
-			this.getKeywordCandidates(query, candidateCount, timing),
+			semanticPromise,
+			keywordPromise,
 		]);
+		clearFallbackTimer();
 		signal?.throwIfAborted();
 
 		if (semanticOutcome.status === "rejected" && keywordOutcome.status === "rejected") {
@@ -109,19 +162,33 @@ export class SearchEngine {
 		signal?: AbortSignal,
 		onFallback?: (reason: string) => void,
 		timing?: RequestTiming,
+		deadlineSignal?: AbortSignal,
 	): Promise<SearchResult[]> {
 		const startTime = Date.now();
 
 		const embedStart = Date.now();
-		const queryEmbedding = await this.embedding.createEmbedding(query, signal, onFallback);
+		const queryEmbedding = await this.embedding.createEmbedding(
+			query,
+			signal,
+			onFallback,
+			deadlineSignal,
+		);
 		const providerDesc =
 			"lastProvider" in this.embedding && typeof this.embedding.lastProvider === "string"
 				? this.embedding.lastProvider
 				: undefined;
 		timing?.add("embed", Date.now() - embedStart, providerDesc);
 		signal?.throwIfAborted();
+		deadlineSignal?.throwIfAborted();
 		const vecStart = Date.now();
-		const results = await this.database.semanticSearch(queryEmbedding, { resultCount });
+		const vectorSignal =
+			signal && deadlineSignal
+				? AbortSignal.any([signal, deadlineSignal])
+				: (signal ?? deadlineSignal);
+		const results = await this.database.semanticSearch(queryEmbedding, {
+			resultCount,
+			signal: vectorSignal,
+		});
 		timing?.add("vec", Date.now() - vecStart);
 
 		logger.info(
