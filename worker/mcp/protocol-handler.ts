@@ -26,14 +26,40 @@ preloadSchemas();
 const SERVER_INSTRUCTIONS =
 	"Choose the tool that answers the task. Use search for a specific Apple API or WWDC question, browse to explore indexed topics, or fetch to read a known URL directly. Cite the source when the retrieved evidence answers the question.";
 
+export type MCPProtocolEvent = "mcp_initialize" | "mcp_tools_list" | "mcp_auth_challenge";
+
 export class MCPProtocolHandler {
 	constructor(
 		private servicesFactory: () => Services | Promise<Services>,
 		private authenticate: (request: Request) => Promise<AuthContext>,
+		private onEvent?: (event: MCPProtocolEvent) => void,
 	) {}
 
 	async handleRequest(request: Request): Promise<Response> {
 		const timing = new RequestTiming();
+		if (this.onEvent && request.method === "POST") {
+			const headerMethod = request.headers.get("Mcp-Method");
+			if (headerMethod === "initialize") this.onEvent("mcp_initialize");
+			else if (headerMethod === "tools/list") this.onEvent("mcp_tools_list");
+			else {
+				const contentLength = Number(request.headers.get("Content-Length") ?? 0);
+				if (contentLength > 0 && contentLength <= 2048) {
+					const emit = this.onEvent;
+					void request
+						.clone()
+						.json()
+						.then((body) => {
+							const method =
+								body && typeof body === "object" && "method" in body
+									? (body as { method?: unknown }).method
+									: undefined;
+							if (method === "initialize") emit("mcp_initialize");
+							else if (method === "tools/list") emit("mcp_tools_list");
+						})
+						.catch(() => {});
+				}
+			}
+		}
 		let services: Services | undefined;
 		const activeToolCalls = new Set<Promise<CallToolResult>>();
 		let authFailure: Error | undefined;
@@ -74,6 +100,7 @@ export class MCPProtocolHandler {
 			const response = await handler.fetch(request);
 			if (authFailure) {
 				const invalid = authFailure instanceof MCPAuthenticationError;
+				if (invalid) this.onEvent?.("mcp_auth_challenge");
 				if (!invalid) void logger.error("MCP authentication services unavailable.");
 				return Response.json(
 					{ error: invalid ? "Invalid MCP token." : "Service temporarily unavailable." },

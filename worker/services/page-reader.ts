@@ -4,7 +4,11 @@ import { AppleAPIClient } from "../collector/AppleAPIClient.js";
 import { ContentProcessor } from "../collector/ContentProcessor.js";
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import type { DatabaseService, PageResult } from "../services/types.js";
-import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
+import {
+	readEdgeJsonWithStale,
+	type StaleCacheRead,
+	writeEdgeJsonWithStale,
+} from "../shared/edge-cache.js";
 import { extractHtmlMarkdown } from "../shared/html-markdown.js";
 import { logger } from "../shared/logger.js";
 import {
@@ -78,6 +82,15 @@ const APPLE_FETCH_HEADERS = {
 	"Accept-Language": "en-US,en;q=0.9",
 };
 
+export function pageEdgeCacheKey(url: string): string {
+	const trimmed = url.replace(/\/$/, "");
+	try {
+		return !trimmed.includes("?") && isDocCPage(new URL(trimmed)) ? trimmed.toLowerCase() : trimmed;
+	} catch {
+		return trimmed;
+	}
+}
+
 export class PageReader {
 	constructor(
 		private readonly database: DatabaseService,
@@ -91,6 +104,7 @@ export class PageReader {
 		signal: AbortSignal,
 		timing?: RequestTiming,
 		planType?: string,
+		prefetchedCache?: Promise<StaleCacheRead<PageResult>>,
 	): Promise<ReadPage> {
 		let url: string;
 		try {
@@ -104,16 +118,16 @@ export class PageReader {
 			);
 		}
 		signal.throwIfAborted();
-		const stored = await this.indexed(url, timing);
+		const stored = await this.indexed(url, timing, prefetchedCache);
 		signal.throwIfAborted();
-		if (stored?.content?.trim())
+		if (stored?.page?.content?.trim())
 			return {
-				...stored,
-				source: isAppleUrl(stored.url) ? "apple" : "third_party",
+				...stored.page,
+				source: isAppleUrl(stored.page.url) ? "apple" : "third_party",
 				provider: "index",
 				status: 200,
-				pageId: stored.id,
-				cacheHit: false,
+				pageId: stored.page.id,
+				cacheHit: stored.cacheHit,
 			};
 		const indexAvailable = stored !== undefined;
 		const cached =
@@ -176,24 +190,19 @@ export class PageReader {
 		return { ...page, pageId: null, cacheHit: false };
 	}
 
-	private pageCacheKey(url: string): string {
-		const trimmed = url.replace(/\/$/, "");
-		try {
-			return !trimmed.includes("?") && isDocCPage(new URL(trimmed))
-				? trimmed.toLowerCase()
-				: trimmed;
-		} catch {
-			return trimmed;
-		}
-	}
-
-	private async indexed(url: string, timing?: RequestTiming) {
-		const cacheKey = this.pageCacheKey(url);
+	private async indexed(
+		url: string,
+		timing?: RequestTiming,
+		prefetchedCache?: Promise<StaleCacheRead<PageResult>>,
+	): Promise<{ page: PageResult | null; cacheHit: boolean } | undefined> {
+		const cacheKey = pageEdgeCacheKey(url);
 		const cacheStart = Date.now();
-		const cached = await readEdgeJsonWithStale<PageResult>("page-v2", cacheKey);
+		const cached = prefetchedCache
+			? await prefetchedCache
+			: await readEdgeJsonWithStale<PageResult>("page-v2", cacheKey);
 		if (cached.state === "fresh" && cached.value?.content?.trim()) {
 			timing?.add("cache", Date.now() - cacheStart, "page");
-			return cached.value;
+			return { page: cached.value, cacheHit: true };
 		}
 		const dbStart = Date.now();
 		try {
@@ -209,13 +218,13 @@ export class PageReader {
 					this.ctx,
 				);
 			}
-			return stored;
+			return { page: stored, cacheHit: false };
 		} catch {
 			timing?.add("db", Date.now() - dbStart, "err");
 			if (cached.state === "stale" && cached.value?.content?.trim()) {
 				logger.warn("Page index unavailable; serving stale edge cache.");
 				timing?.add("cache", 0, "stale");
-				return cached.value;
+				return { page: cached.value, cacheHit: true };
 			}
 			logger.warn("Page index unavailable; trying live retrieval.");
 			return undefined;
@@ -284,9 +293,9 @@ export class PageReader {
 		}
 		if (indexAvailable && finalUrl !== url) {
 			const stored = await this.indexed(finalUrl);
-			if (stored?.content?.trim()) {
+			if (stored?.page?.content?.trim()) {
 				await finalResponse?.body?.cancel();
-				return { ...stored, source: "apple", provider: "index", status: 200 };
+				return { ...stored.page, source: "apple", provider: "index", status: 200 };
 			}
 		}
 		if (isDocCPage(new URL(finalUrl))) {

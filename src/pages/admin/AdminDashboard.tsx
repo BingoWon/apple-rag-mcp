@@ -222,6 +222,7 @@ export default function AdminDashboard() {
 				loading={loading}
 				query={query}
 				onChannelChange={(channel) => setQuery((value) => ({ ...value, channel }))}
+				onRefresh={() => refresh.current()}
 			/>
 		</div>
 	);

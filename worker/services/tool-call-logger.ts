@@ -11,11 +11,14 @@ interface LogEntry extends OperationContext {
 	outcome: ToolOutcome;
 	ipAddress?: string;
 	countryCode?: string | null;
+	timingMs?: string | null;
 }
 export interface SearchLogEntry extends LogEntry {
 	requestedQuery: string;
 	actualQuery: string;
 	resultCount: number;
+	cacheHit?: boolean;
+	top1Score?: number | null;
 }
 export interface FetchLogEntry extends LogEntry {
 	requestedUrl: string;
@@ -38,6 +41,9 @@ export class ToolCallLogger {
 			requested_query: entry.requestedQuery,
 			actual_query: entry.actualQuery,
 			result_count: entry.resultCount,
+			cache_hit: entry.cacheHit ? 1 : 0,
+			top1_score: entry.top1Score ?? null,
+			timing_ms: entry.timingMs ?? null,
 		});
 	}
 	logFetch(entry: FetchLogEntry): void {
@@ -49,12 +55,17 @@ export class ToolCallLogger {
 			provider: entry.provider ?? null,
 			upstream_status: entry.upstreamStatus ?? null,
 			cache_hit: entry.cacheHit ? 1 : 0,
+			timing_ms: entry.timingMs ?? null,
 		});
 	}
-	logBrowse(entry: LogEntry & { requestedUrl: string; resultCount: number }): void {
+	logBrowse(
+		entry: LogEntry & { requestedUrl: string; resultCount: number; cacheHit?: boolean },
+	): void {
 		this.write("browse_logs", entry, {
 			requested_url: entry.requestedUrl,
 			result_count: entry.resultCount,
+			cache_hit: entry.cacheHit ? 1 : 0,
+			timing_ms: entry.timingMs ?? null,
 		});
 	}
 	private write(

@@ -39,4 +39,14 @@ export class RequestTiming {
 			})
 			.join(", ");
 	}
+
+	toCompactJson(): string | null {
+		if (this.entries.length === 0) return null;
+		const stages: Record<string, number> = {};
+		for (const entry of this.entries) {
+			if (entry.dur === undefined || !Number.isFinite(entry.dur)) continue;
+			stages[entry.name] = (stages[entry.name] ?? 0) + entry.dur;
+		}
+		return Object.keys(stages).length > 0 ? JSON.stringify(stages) : null;
+	}
 }

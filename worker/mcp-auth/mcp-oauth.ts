@@ -204,13 +204,13 @@ function normalizeScope(scope?: unknown): string {
 	if (scope === undefined || scope === null || String(scope).trim() === "") {
 		return MCP_OAUTH_SCOPE;
 	}
-	const parts = String(scope).trim().split(/\s+/).filter(Boolean);
-	if (parts.length === 0) return MCP_OAUTH_SCOPE;
-	const allowed = new Set(MCP_OAUTH_SCOPE.split(" "));
-	if (parts.some((p) => !allowed.has(p))) {
+	const raw = String(scope).trim();
+	if (raw.length > 512 || /[\r\n\0]/.test(raw)) {
 		throw new OAuthError("invalid_scope", `Supported scope: ${MCP_OAUTH_SCOPE}.`);
 	}
-	return [...new Set(parts)].join(" ");
+	// Per RFC 6749 §3.3, down-scope extra client defaults (e.g. openid, offline_access)
+	// cleanly to the supported MCP tool scope rather than aborting authorization.
+	return MCP_OAUTH_SCOPE;
 }
 
 function normalizeResource(resource: unknown, mcpOrigin: string, webOrigin: string): string | null {
@@ -220,6 +220,7 @@ function normalizeResource(resource: unknown, mcpOrigin: string, webOrigin: stri
 	const trimmed = String(resource).trim().replace(/\/+$/, "");
 	const validResources = new Set([
 		mcpOrigin.replace(/\/+$/, ""),
+		`${mcpOrigin.replace(/\/+$/, "")}/mcp`,
 		`${webOrigin.replace(/\/+$/, "")}/mcp`,
 	]);
 	if (!validResources.has(trimmed)) {
@@ -422,7 +423,7 @@ export class MCPOAuthService {
 		const resource = normalizeResource(input.resource, this.mcpOrigin, this.webOrigin);
 		const state =
 			input.state !== undefined && String(input.state).length > 0
-				? z.string().min(1).max(512).parse(input.state)
+				? z.string().min(1).max(4096).parse(input.state)
 				: null;
 
 		const id = randomSecret();

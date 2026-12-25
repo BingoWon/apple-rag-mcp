@@ -34,6 +34,9 @@ export function resultLogs(kind: "search" | "browse") {
 		requested_query: z.string().optional(),
 		actual_query: z.string().optional(),
 		embedding_attempts: embeddingAttempts.optional(),
+		cache_hit: z.boolean().optional(),
+		top1_score: z.number().nullable().optional(),
+		timing_ms: z.record(z.string(), z.number()).nullable().optional(),
 		result_count: z.number(),
 		response_time_ms: z.number().nullable(),
 		status_code: z.number().nullable(),
@@ -99,7 +102,7 @@ export function resultLogs(kind: "search" | "browse") {
 			const total = Number(countResult?.total) || 0;
 
 			const logsResult = await c.env.DB.prepare(`
-      SELECT id, user_id, ip_address AS user_ip, channel, credential_id, session_id, auth_method, request_id, reported_client, client_name, client_version, ${kind === "search" ? "requested_query, actual_query" : "requested_url"}, result_count,
+      SELECT id, user_id, ip_address AS user_ip, channel, credential_id, session_id, auth_method, request_id, reported_client, client_name, client_version, ${kind === "search" ? "requested_query, actual_query, top1_score" : "requested_url"}, cache_hit, timing_ms, result_count,
              response_time_ms, status_code, error_code AS reason, outcome, country_code, created_at ${kind === "search" ? attemptsSql : ""}
       FROM ${table}${where}
       ORDER BY julianday(created_at) DESC, id DESC
@@ -127,11 +130,14 @@ export function resultLogs(kind: "search" | "browse") {
 						? {
 								requested_query: requestedQuery,
 								actual_query: actualQuery,
+								top1_score: row.top1_score == null ? null : Number(row.top1_score),
 								embedding_attempts: embeddingAttempts.parse(
 									JSON.parse(String(row.embedding_attempts ?? "[]")),
 								),
 							}
 						: { requested_url: String(row.requested_url) }),
+					cache_hit: Boolean(row.cache_hit),
+					timing_ms: parseTimingMs(row.timing_ms),
 					result_count: Number(row.result_count) || 0,
 					response_time_ms: row.response_time_ms == null ? null : Number(row.response_time_ms),
 					status_code: row.status_code ? Number(row.status_code) : null,
@@ -174,4 +180,19 @@ export function resultLogs(kind: "search" | "browse") {
 	});
 
 	return app;
+}
+
+function parseTimingMs(raw: unknown): Record<string, number> | null {
+	if (typeof raw !== "string" || !raw) return null;
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const out: Record<string, number> = {};
+		for (const [k, v] of Object.entries(parsed)) {
+			if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+		}
+		return Object.keys(out).length > 0 ? out : null;
+	} catch {
+		return null;
+	}
 }

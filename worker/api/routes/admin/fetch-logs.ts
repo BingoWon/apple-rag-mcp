@@ -33,6 +33,7 @@ const AdminFetchLogSchema = z.object({
 	provider: z.string().nullable(),
 	upstream_status: z.number().nullable(),
 	cache_hit: z.boolean(),
+	timing_ms: z.record(z.string(), z.number()).nullable().optional(),
 	country_code: z.string().nullable(),
 	created_at: z.string(),
 });
@@ -94,7 +95,7 @@ app.openapi(getFetchLogsRoute, async (c) => {
 
 		const logsResult = await c.env.DB.prepare(`
       SELECT id, user_id, ip_address AS user_ip, channel, credential_id, session_id, auth_method, request_id, reported_client, client_name, client_version, requested_url, actual_url, page_id,
-             response_time_ms, status_code, error_code AS reason, outcome, country_code, created_at, content_source, provider, upstream_status, cache_hit
+             response_time_ms, status_code, error_code AS reason, outcome, country_code, created_at, content_source, provider, upstream_status, cache_hit, timing_ms
       FROM fetch_logs${where}
       ORDER BY julianday(created_at) DESC, id DESC
       LIMIT ? OFFSET ?
@@ -128,6 +129,19 @@ app.openapi(getFetchLogsRoute, async (c) => {
 				provider: row.provider as string | null,
 				upstream_status: row.upstream_status == null ? null : Number(row.upstream_status),
 				cache_hit: Boolean(row.cache_hit),
+				timing_ms: (() => {
+					if (typeof row.timing_ms !== "string" || !row.timing_ms) return null;
+					try {
+						const parsed = JSON.parse(row.timing_ms) as Record<string, unknown>;
+						const out: Record<string, number> = {};
+						for (const [k, v] of Object.entries(parsed ?? {})) {
+							if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+						}
+						return Object.keys(out).length > 0 ? out : null;
+					} catch {
+						return null;
+					}
+				})(),
 				country_code: row.country_code as string | null,
 				created_at: row.created_at as string,
 			};

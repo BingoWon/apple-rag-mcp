@@ -14,6 +14,7 @@ export interface SearchEngineResult {
 	results: SearchResult[];
 	additionalUrls: AdditionalUrl[];
 	degradations: string[];
+	top1Score?: number | null;
 }
 
 const DEFAULT_SEMANTIC_FALLBACK_DEADLINE_MS = 3_200;
@@ -116,10 +117,11 @@ export class SearchEngine {
 		const processedResults = this.mergeByUrl([...semanticResults, ...keywordResults]);
 
 		if (processedResults.length === 0) {
-			return { results: [], additionalUrls: [], degradations };
+			return { results: [], additionalUrls: [], degradations, top1Score: null };
 		}
 
 		let order: number[];
+		let top1Score: number | null = null;
 
 		try {
 			const rerankStart = Date.now();
@@ -134,6 +136,10 @@ export class SearchEngine {
 			signal?.throwIfAborted();
 
 			order = rankedDocuments.map((doc) => doc.originalIndex);
+			const topScore = rankedDocuments[0]?.relevanceScore;
+			if (typeof topScore === "number" && Number.isFinite(topScore)) {
+				top1Score = Math.round(topScore * 1000) / 1000;
+			}
 		} catch (error) {
 			signal?.throwIfAborted();
 			degradations.push("RERANKING_UNAVAILABLE");
@@ -150,7 +156,12 @@ export class SearchEngine {
 			.slice(0, 10)
 			.map(({ url, title, contentLength }) => ({ url, title, characterCount: contentLength }));
 
-		return { results: finalResults, additionalUrls, degradations: [...new Set(degradations)] };
+		return {
+			results: finalResults,
+			additionalUrls,
+			degradations: [...new Set(degradations)],
+			top1Score,
+		};
 	}
 
 	/**

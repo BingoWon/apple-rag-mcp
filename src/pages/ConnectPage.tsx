@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { AgentSetupCard } from "@/components/agent/AgentSetupCard";
@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/Button";
 import { CodeBlock } from "@/components/ui/code-block";
 import { AppNavbar } from "@/components/ui/resizable-navbar";
 import { usePageScroll } from "@/hooks/usePageScroll";
+import { trackFunnelEvent } from "@/lib/telemetry";
 
 const commands =
 	'npm install -g apple-rag-cli\napple-rag auth login\napple-rag search "SwiftUI NavigationStack path binding" --limit 3 --json\napple-rag browse --json\napple-rag fetch "https://developer.apple.com/documentation/swiftui" --json';
@@ -16,6 +17,9 @@ export default function ConnectPage() {
 	const { t } = useTranslation();
 	const [referenceOpen, setReferenceOpen] = useState(false);
 	usePageScroll();
+	useEffect(() => {
+		trackFunnelEvent("connect_guide_view");
+	}, []);
 	return (
 		<div className="min-h-screen bg-background">
 			<AppNavbar />

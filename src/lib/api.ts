@@ -298,6 +298,19 @@ class ApiClient {
 		});
 	}
 
+	async probeAdminCircuits(payload?: { provider?: string; action?: "probe" | "reset" }) {
+		return this.post<{
+			action?: string;
+			provider?: string;
+			results?: Array<{
+				provider: string;
+				action: string;
+				httpStatus?: number;
+				detail?: string;
+			}>;
+		}>("/admin/circuits/probe", payload ?? {});
+	}
+
 	async getAdminUsers(page = 1, limit = 50, signal?: AbortSignal) {
 		return this.get("/admin/users", { params: { limit, offset: (page - 1) * limit }, signal });
 	}

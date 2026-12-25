@@ -90,7 +90,28 @@ export function LogDetails({
 				["admin.col_upstream", kind === "fetch" ? (log.upstream_status ?? null) : undefined],
 				[
 					"admin.col_cache",
-					kind === "fetch" ? t(log.cache_hit ? "admin.cache_hit" : "admin.cache_miss") : undefined,
+					log.cache_hit !== undefined
+						? t(log.cache_hit ? "admin.cache_hit" : "admin.cache_miss")
+						: undefined,
+				],
+				[
+					"admin.col_top1_score",
+					kind === "search" && log.top1_score != null ? log.top1_score.toFixed(2) : undefined,
+				],
+				[
+					"admin.col_stage_timing",
+					log.timing_ms && Object.keys(log.timing_ms).length > 0 ? (
+						<span key="timing" className="inline-flex flex-wrap gap-1.5 tabular-nums">
+							{Object.entries(log.timing_ms).map(([stage, ms]) => (
+								<span
+									key={stage}
+									className="rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-foreground"
+								>
+									{stage}: {ms}ms
+								</span>
+							))}
+						</span>
+					) : undefined,
 				],
 				["admin.col_page_id", kind === "fetch" ? (log.page_id ?? null) : undefined],
 				["admin.col_results", kind !== "fetch" ? (log.result_count ?? 0) : undefined],

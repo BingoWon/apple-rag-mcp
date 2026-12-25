@@ -1,10 +1,15 @@
 import { createRoute, z } from "@hono/zod-openapi";
 import type {
 	AdminDashboardStats,
+	AdminFunnelSummary,
 	AdminMetricStats,
 	AdminModelCosts,
 	AdminModelStageLatency,
+	AdminOpenCircuit,
+	AdminOpsAlert,
+	AdminSearchQuality,
 	AdminStatsQuery,
+	AdminSystemHealth,
 	AdminToolLatency,
 	AdminToolLatencySeries,
 	ModelCostCategory,
@@ -142,6 +147,52 @@ const modelStageLatencySchema = z.object({
 	avg_ms: z.number().nullable(),
 	max_ms: z.number().nullable(),
 });
+const healthSchema = z.object({
+	circuits: z.array(
+		z.object({
+			provider: z.string(),
+			http_status: z.number(),
+			detail: z.string(),
+			opened_at: z.string(),
+			failure_count: z.number(),
+			last_probe_at: z.string().nullable(),
+			probe_count: z.number(),
+		}),
+	),
+	ops_alerts: z.array(
+		z.object({
+			key: z.string(),
+			status: z.string(),
+			first_failed_at: z.string(),
+			failure_count: z.number(),
+			last_error: z.string().nullable(),
+		}),
+	),
+});
+const searchQualitySchema = z.object({
+	total_searches: z.number(),
+	cache_hits: z.number(),
+	fetch_total: z.number(),
+	fetch_cache_hits: z.number(),
+	browse_total: z.number(),
+	browse_cache_hits: z.number(),
+	scored_searches: z.number(),
+	avg_top1_score: z.number().nullable(),
+	low_score_searches: z.number(),
+	avg_stages: z.object({
+		quota_ms: z.number().nullable(),
+		db_ms: z.number().nullable(),
+		embed_ms: z.number().nullable(),
+		vec_ms: z.number().nullable(),
+		rerank_ms: z.number().nullable(),
+	}),
+});
+const funnelSchema = z.object({
+	events: z.record(z.string(), z.number()),
+	oauth_clients: z.number(),
+	oauth_sessions: z.number(),
+	cli_sessions: z.number(),
+});
 const errorSchema = z.object({
 	success: z.boolean(),
 	error: z.object({ code: z.string(), message: z.string() }),
@@ -177,6 +228,9 @@ const statsRoute = createRoute({
 							generated_at: z.string(),
 							model_costs: modelCostsSchema,
 							model_latency: z.array(modelStageLatencySchema),
+							health: healthSchema,
+							search_quality: searchQualitySchema,
+							funnel: funnelSchema,
 							billing: z.object({
 								history_complete: z.boolean(),
 								synced_at: z.string().nullable(),
@@ -571,6 +625,16 @@ app.openapi(statsRoute, async (c) => {
 			end,
 			...(query.channel ? [query.channel] : []),
 		);
+		const searchProbeClause = query.exclude_probes ? `AND ${notProbeSql("search_logs")}` : "";
+		const fetchProbeClause = query.exclude_probes ? `AND ${notProbeSql("fetch_logs")}` : "";
+		const browseProbeClause = query.exclude_probes ? `AND ${notProbeSql("browse_logs")}` : "";
+		const channelClause = query.channel ? "AND channel = ?" : "";
+		const channelBind = query.channel ? [query.channel] : [];
+		const sgtStartDay = new Date(range.start + OFFSET).toISOString().slice(0, 10);
+		const sgtEndDay = new Date(Math.max(range.start, range.end - 1) + OFFSET)
+			.toISOString()
+			.slice(0, 10);
+
 		const [
 			receipts,
 			billingPeople,
@@ -579,6 +643,12 @@ app.openapi(statsRoute, async (c) => {
 			modelRows,
 			modelCoverage,
 			modelLatencyRows,
+			opsAlertRows,
+			searchQualityRows,
+			fetchCacheRows,
+			browseCacheRows,
+			funnelEventRows,
+			connectionCounts,
 			...latencyResults
 		] = await c.env.DB.batch<Record<string, unknown>>([
 			c.env.DB.prepare(
@@ -594,6 +664,52 @@ app.openapi(statsRoute, async (c) => {
 			modelCostQuery,
 			c.env.DB.prepare("SELECT MIN(created_at) AS first_recorded_at FROM model_usage_events"),
 			modelLatencyQuery,
+			c.env.DB.prepare(
+				"SELECT key, status, first_failed_at, last_alert_at, failure_count, last_error FROM ops_alert_state ORDER BY first_failed_at ASC",
+			),
+			c.env.DB.prepare(
+				`SELECT
+					COUNT(*) AS total_searches,
+					SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits,
+					SUM(CASE WHEN top1_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_searches,
+					ROUND(AVG(top1_score), 3) AS avg_top1_score,
+					SUM(CASE WHEN top1_score IS NOT NULL AND top1_score < 1.5 THEN 1 ELSE 0 END) AS low_score_searches,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.quota') AS REAL) END)) AS quota_ms,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.db') AS REAL) END)) AS db_ms,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.embed') AS REAL) END)) AS embed_ms,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.vec') AS REAL) END)) AS vec_ms,
+					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.rerank') AS REAL) END)) AS rerank_ms
+				FROM search_logs
+				WHERE created_at >= ? AND created_at < ?
+				  AND outcome IN ('success', 'degraded')
+				  ${searchProbeClause}
+				  ${channelClause}`,
+			).bind(start, end, ...channelBind),
+			c.env.DB.prepare(
+				`SELECT COUNT(*) AS total, SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits
+				FROM fetch_logs
+				WHERE created_at >= ? AND created_at < ?
+				  AND outcome IN ('success', 'degraded')
+				  ${fetchProbeClause}
+				  ${channelClause}`,
+			).bind(start, end, ...channelBind),
+			c.env.DB.prepare(
+				`SELECT COUNT(*) AS total, SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits
+				FROM browse_logs
+				WHERE created_at >= ? AND created_at < ?
+				  AND outcome IN ('success', 'degraded')
+				  ${browseProbeClause}
+				  ${channelClause}`,
+			).bind(start, end, ...channelBind),
+			c.env.DB.prepare(
+				"SELECT event, SUM(count) AS total FROM funnel_daily WHERE day >= ? AND day <= ? GROUP BY event",
+			).bind(sgtStartDay, sgtEndDay),
+			c.env.DB.prepare(
+				`SELECT
+					(SELECT COUNT(*) FROM mcp_oauth_clients) AS oauth_clients,
+					(SELECT COUNT(*) FROM mcp_oauth_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS oauth_sessions,
+					(SELECT COUNT(*) FROM cli_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS cli_sessions`,
+			).bind(now, now),
 			...latencyQueries,
 		]);
 		const timelineDates = metrics.searches.points.map(({ date }) => date);
@@ -661,10 +777,94 @@ app.openapi(statsRoute, async (c) => {
 				avg_ms: nullableLatency(row.avg_ms),
 				max_ms: nullableLatency(row.max_ms),
 			}));
+		const circuits: AdminOpenCircuit[] = [];
+		const opsAlerts: AdminOpsAlert[] = [];
+		for (const row of opsAlertRows?.results ?? []) {
+			const key = String(row.key ?? "");
+			const openedMs = Number(row.first_failed_at) || now;
+			const failureCount = Number(row.failure_count) || 1;
+			if (key.startsWith("circuit:") && String(row.status) === "open") {
+				let parsed: {
+					httpStatus?: number;
+					detail?: string;
+					lastProbeAt?: number;
+					probeCount?: number;
+				} = {};
+				try {
+					if (typeof row.last_error === "string") parsed = JSON.parse(row.last_error);
+				} catch {
+					parsed = { detail: String(row.last_error ?? "") };
+				}
+				circuits.push({
+					provider: key.slice("circuit:".length),
+					http_status: typeof parsed.httpStatus === "number" ? parsed.httpStatus : 402,
+					detail: typeof parsed.detail === "string" ? parsed.detail : "",
+					opened_at: new Date(openedMs).toISOString(),
+					failure_count: failureCount,
+					last_probe_at:
+						typeof parsed.lastProbeAt === "number" && parsed.lastProbeAt > 0
+							? new Date(parsed.lastProbeAt).toISOString()
+							: null,
+					probe_count: typeof parsed.probeCount === "number" ? parsed.probeCount : 0,
+				});
+			} else if (key) {
+				opsAlerts.push({
+					key,
+					status: String(row.status ?? "outage"),
+					first_failed_at: new Date(openedMs).toISOString(),
+					failure_count: failureCount,
+					last_error: row.last_error == null ? null : String(row.last_error),
+				});
+			}
+		}
+		const health: AdminSystemHealth = { circuits, ops_alerts: opsAlerts };
+
+		const sqRow = searchQualityRows?.results?.[0] ?? {};
+		const fcRow = fetchCacheRows?.results?.[0] ?? {};
+		const bcRow = browseCacheRows?.results?.[0] ?? {};
+		const avgTop1Raw = sqRow.avg_top1_score;
+		const searchQuality: AdminSearchQuality = {
+			total_searches: Number(sqRow.total_searches) || 0,
+			cache_hits: Number(sqRow.cache_hits) || 0,
+			fetch_total: Number(fcRow.total) || 0,
+			fetch_cache_hits: Number(fcRow.cache_hits) || 0,
+			browse_total: Number(bcRow.total) || 0,
+			browse_cache_hits: Number(bcRow.cache_hits) || 0,
+			scored_searches: Number(sqRow.scored_searches) || 0,
+			avg_top1_score:
+				avgTop1Raw !== null && avgTop1Raw !== undefined && Number.isFinite(Number(avgTop1Raw))
+					? Number(avgTop1Raw)
+					: null,
+			low_score_searches: Number(sqRow.low_score_searches) || 0,
+			avg_stages: {
+				quota_ms: nullableLatency(sqRow.quota_ms),
+				db_ms: nullableLatency(sqRow.db_ms),
+				embed_ms: nullableLatency(sqRow.embed_ms),
+				vec_ms: nullableLatency(sqRow.vec_ms),
+				rerank_ms: nullableLatency(sqRow.rerank_ms),
+			},
+		};
+
+		const funnelEvents: Record<string, number> = {};
+		for (const row of funnelEventRows?.results ?? []) {
+			const name = String(row.event ?? "");
+			if (name) funnelEvents[name] = Number(row.total) || 0;
+		}
+		const connRow = connectionCounts?.results?.[0] ?? {};
+		const funnel: AdminFunnelSummary = {
+			events: funnelEvents,
+			oauth_clients: Number(connRow.oauth_clients) || 0,
+			oauth_sessions: Number(connRow.oauth_sessions) || 0,
+			cli_sessions: Number(connRow.cli_sessions) || 0,
+		};
+
 		const data: AdminDashboardStats = {
 			billing,
 			model_costs: modelCosts,
 			model_latency: modelLatency,
+			health,
+			search_quality: searchQuality,
+			funnel,
 			start,
 			end,
 			timezone: "Asia/Singapore",

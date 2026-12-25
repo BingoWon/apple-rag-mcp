@@ -28,6 +28,8 @@ export interface AdminLog {
 	provider?: string | null;
 	upstream_status?: number | null;
 	cache_hit?: boolean;
+	top1_score?: number | null;
+	timing_ms?: Record<string, number> | null;
 	country_code: string | null;
 	created_at: string;
 }

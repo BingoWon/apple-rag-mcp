@@ -13,6 +13,7 @@ import { extractClientInfo } from "../services/request-info.js";
 import { ToolCallLogger } from "../services/tool-call-logger.js";
 import { rejectOperation, ToolService } from "../services/tool-service.js";
 import type { AuthContext, Services } from "../services/types.js";
+import { optionalExecutionCtx, recordFunnelEvent } from "../shared/funnel.js";
 import { RequestTiming } from "../shared/timing.js";
 import type { Env } from "../shared/types.js";
 import { CLIAuthorization, OAuthError } from "./authorization.js";
@@ -73,17 +74,22 @@ cliOAuthRoutes.get("/authorize", async (c) => {
 	const service = auth(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "authorize", 20);
 	const result = await service.start(c.req.query(), "code");
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "cli_auth_start", "cli");
 	return c.redirect("authorization_url" in result ? result.authorization_url! : "/", 302);
 });
 cliOAuthRoutes.post("/device/code", async (c) => {
 	const service = auth(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "device", 20);
-	return c.json(await service.start(await form(c.req.raw), "device"));
+	const result = await service.start(await form(c.req.raw), "device");
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "cli_auth_start", "cli");
+	return c.json(result);
 });
 cliOAuthRoutes.post("/token", async (c) => {
 	const service = auth(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "token", 60);
-	return c.json(await service.exchange(await form(c.req.raw)));
+	const tokens = await service.exchange(await form(c.req.raw));
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "cli_auth_complete", "cli");
+	return c.json(tokens);
 });
 cliOAuthRoutes.post("/revoke", async (c) => {
 	const service = auth(c.env, c.req.raw);

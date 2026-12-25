@@ -1,11 +1,10 @@
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import { createModelAlertReporter } from "../services/model-alerts.js";
 import type {
-	AdditionalUrl,
 	AppConfig,
+	CachedSearchPayload,
 	RAGQuery,
 	RAGResult,
-	SearchResult,
 	SearchTrace,
 } from "../services/types.js";
 import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
@@ -20,9 +19,12 @@ import { SearchEngine } from "./search-engine.js";
 const SEARCH_CACHE_TTL_SECONDS = 180;
 const SEARCH_STALE_TTL_SECONDS = 86_400;
 
-interface CachedSearchPayload {
-	results: SearchResult[];
-	additionalUrls: AdditionalUrl[];
+export function searchCacheKey(
+	country: string | undefined,
+	resultCount: number,
+	trimmedQuery: string,
+): string {
+	return JSON.stringify([rankingRoute(country), resultCount, trimmedQuery.toLowerCase()]);
 }
 
 export class RAGService {
@@ -55,13 +57,11 @@ export class RAGService {
 
 		const resultCount = Math.min(Math.max(result_count, 1), 10);
 		const trace = request.trace ?? { requestId: crypto.randomUUID() };
-		const cacheKey = JSON.stringify([
-			rankingRoute(trace.country),
-			resultCount,
-			trimmedQuery.toLowerCase(),
-		]);
+		const cacheKey = searchCacheKey(trace.country, resultCount, trimmedQuery);
 		const cacheStart = Date.now();
-		const cached = await readEdgeJsonWithStale<CachedSearchPayload>("search-v2", cacheKey);
+		const cached = request.prefetchedCache
+			? await request.prefetchedCache
+			: await readEdgeJsonWithStale<CachedSearchPayload>("search-v2", cacheKey);
 		signal?.throwIfAborted();
 		if (
 			cached.state === "fresh" &&
@@ -77,6 +77,8 @@ export class RAGService {
 				additionalUrls: cached.value.additionalUrls ?? [],
 				count: cached.value.results.length,
 				processing_time_ms: Date.now() - startTime,
+				cacheHit: true,
+				top1Score: cached.value.top1Score ?? null,
 			};
 		}
 
@@ -118,7 +120,11 @@ export class RAGService {
 				writeEdgeJsonWithStale(
 					"search-v2",
 					cacheKey,
-					{ results, additionalUrls: search.additionalUrls },
+					{
+						results,
+						additionalUrls: search.additionalUrls,
+						top1Score: search.top1Score ?? null,
+					},
 					SEARCH_CACHE_TTL_SECONDS,
 					SEARCH_STALE_TTL_SECONDS,
 					this.ctx,
@@ -132,6 +138,8 @@ export class RAGService {
 				additionalUrls: search.additionalUrls,
 				count: results.length,
 				processing_time_ms: elapsed,
+				cacheHit: false,
+				top1Score: search.top1Score ?? null,
 			};
 			return result;
 		} catch (error) {
@@ -152,6 +160,8 @@ export class RAGService {
 					additionalUrls: cached.value.additionalUrls ?? [],
 					count: cached.value.results.length,
 					processing_time_ms: Date.now() - startTime,
+					cacheHit: true,
+					top1Score: cached.value.top1Score ?? null,
 				};
 				return result;
 			}

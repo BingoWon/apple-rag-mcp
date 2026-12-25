@@ -99,10 +99,62 @@ export interface AdminModelStageLatency {
 	max_ms: number | null;
 }
 
+export interface AdminOpenCircuit {
+	provider: string;
+	http_status: number;
+	detail: string;
+	opened_at: string;
+	failure_count: number;
+	last_probe_at: string | null;
+	probe_count: number;
+}
+
+export interface AdminOpsAlert {
+	key: string;
+	status: string;
+	first_failed_at: string;
+	failure_count: number;
+	last_error: string | null;
+}
+
+export interface AdminSystemHealth {
+	circuits: AdminOpenCircuit[];
+	ops_alerts: AdminOpsAlert[];
+}
+
+export interface AdminSearchQuality {
+	total_searches: number;
+	cache_hits: number;
+	fetch_total: number;
+	fetch_cache_hits: number;
+	browse_total: number;
+	browse_cache_hits: number;
+	scored_searches: number;
+	avg_top1_score: number | null;
+	low_score_searches: number;
+	avg_stages: {
+		quota_ms: number | null;
+		db_ms: number | null;
+		embed_ms: number | null;
+		vec_ms: number | null;
+		rerank_ms: number | null;
+	};
+}
+
+export interface AdminFunnelSummary {
+	events: Record<string, number>;
+	oauth_clients: number;
+	oauth_sessions: number;
+	cli_sessions: number;
+}
+
 export interface AdminDashboardStats {
 	billing: AdminBillingStats;
 	model_costs: AdminModelCosts;
 	model_latency: AdminModelStageLatency[];
+	health: AdminSystemHealth;
+	search_quality: AdminSearchQuality;
+	funnel: AdminFunnelSummary;
 	channels: Record<ToolChannel, AdminMetricStats>;
 	latency: AdminToolLatency;
 	start: string;

@@ -5,6 +5,7 @@ import { authMiddleware } from "../api/middleware/auth.js";
 import type { AppEnv } from "../api/types/hono.js";
 import { OAuthError } from "../cli/authorization.js";
 import { extractClientInfo } from "../services/request-info.js";
+import { optionalExecutionCtx, recordFunnelEvent } from "../shared/funnel.js";
 import type { Env } from "../shared/types.js";
 import { MCP_OAUTH_ISSUER, MCPOAuthService } from "./mcp-oauth.js";
 
@@ -41,7 +42,20 @@ mcpOAuthRoutes.use("*", async (c, next) => {
 	for (const [k, v] of Object.entries(noStore)) c.header(k, v);
 	await next();
 });
-mcpOAuthRoutes.onError((error) => {
+mcpOAuthRoutes.onError((error, c) => {
+	const path = new URL(c.req.url).pathname;
+	const errCode =
+		error instanceof OAuthError
+			? error.error
+			: error instanceof z.ZodError
+				? "zod_invalid_request"
+				: "internal";
+	console.warn(`[MCP_OAUTH] ${path} failed: ${errCode}`);
+	if (path.endsWith("/authorize")) {
+		recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_authorize_error", "oauth");
+	} else if (path.endsWith("/token")) {
+		recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_token_error", "oauth");
+	}
 	if (error instanceof OAuthError) {
 		return Response.json(
 			{ error: error.error, error_description: error.message },
@@ -72,6 +86,7 @@ mcpOAuthRoutes.post("/register", async (c) => {
 		throw new OAuthError("invalid_client_metadata", "Expected a JSON client metadata object.");
 	}
 	const client = await service.registerClient(body as Record<string, unknown>);
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_register", "oauth");
 	return c.json(client, 201);
 });
 
@@ -79,13 +94,16 @@ mcpOAuthRoutes.get("/authorize", async (c) => {
 	const service = serviceFromMcpRequest(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "authorize", 30);
 	const result = await service.startAuthorize(c.req.query());
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_authorize_start", "oauth");
 	return c.redirect(result.authorization_url, 302);
 });
 
 mcpOAuthRoutes.post("/token", async (c) => {
 	const service = serviceFromMcpRequest(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "token", 60);
-	return c.json(await service.exchange(await parseFormOrJson(c.req.raw)));
+	const tokens = await service.exchange(await parseFormOrJson(c.req.raw));
+	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_token_issued", "oauth");
+	return c.json(tokens);
 });
 
 mcpOAuthRoutes.post("/revoke", async (c) => {
@@ -146,9 +164,16 @@ export function createMCPOAuthManageRoutes() {
 		const input = z
 			.object({ request: z.string().min(10).max(120), approve: z.boolean() })
 			.parse(await c.req.json());
+		const decision = await service.decide(c.get("userId"), input.approve, input.request);
+		recordFunnelEvent(
+			c.env.DB,
+			optionalExecutionCtx(c),
+			input.approve ? "oauth_approve" : "oauth_deny",
+			"oauth",
+		);
 		return c.json({
 			success: true,
-			data: await service.decide(c.get("userId"), input.approve, input.request),
+			data: decision,
 		});
 	});
 

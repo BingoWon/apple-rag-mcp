@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowButton } from "@/components/effects/arrow-button";
 import ColourfulText from "@/components/effects/colourful-text";
 import { JevText } from "@/components/effects/jev-brand";
+import { trackFunnelEvent } from "@/lib/telemetry";
 import { cn } from "@/lib/utils";
 
 export const HeroContent: React.FC = () => {
@@ -101,6 +102,7 @@ export const HeroContent: React.FC = () => {
 						href="https://github.com/BingoWon/apple-rag-mcp"
 						target="_blank"
 						rel="noopener noreferrer"
+						onClick={() => trackFunnelEvent("github_star_click")}
 						className={rainbowButtonStyles}
 					>
 						<div className="flex items-center">

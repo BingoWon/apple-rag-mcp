@@ -23,6 +23,7 @@ export async function createServices(
 			database: rag.database,
 			rateLimit,
 			logger,
+			db: env.DB,
 			ctx,
 		};
 	} catch (error) {

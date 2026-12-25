@@ -2,6 +2,7 @@ import type { BrowseData, BrowseInput } from "../../shared/browse.js";
 import type { WaitUntilContext } from "../services/d1-utils.js";
 import type { PageReader, StoredWebPage } from "../services/page-reader.js";
 import type { ToolCallLogger } from "../services/tool-call-logger.js";
+import type { StaleCacheRead } from "../shared/edge-cache.js";
 import type { RequestTiming } from "../shared/timing.js";
 
 export interface SearchTrace {
@@ -11,6 +12,12 @@ export interface SearchTrace {
 	country?: string;
 }
 
+export interface CachedSearchPayload {
+	results: SearchResult[];
+	additionalUrls: AdditionalUrl[];
+	top1Score?: number | null;
+}
+
 export interface RAGQuery {
 	trace?: SearchTrace;
 	startedAt?: number;
@@ -18,6 +25,7 @@ export interface RAGQuery {
 	result_count?: number;
 	signal?: AbortSignal;
 	timing?: RequestTiming;
+	prefetchedCache?: Promise<StaleCacheRead<CachedSearchPayload>>;
 }
 
 export interface AdditionalUrl {
@@ -34,6 +42,8 @@ export interface RAGResult {
 	count: number;
 	processing_time_ms: number;
 	degradations: string[];
+	cacheHit?: boolean;
+	top1Score?: number | null;
 }
 
 export interface SearchResult {
@@ -53,6 +63,7 @@ export interface Services {
 	database: DatabaseService;
 	logger: ToolCallLogger;
 	rateLimit: RateLimitService;
+	db?: D1Database;
 	ctx?: WaitUntilContext;
 }
 

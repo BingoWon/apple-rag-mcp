@@ -1,12 +1,13 @@
 import { IconCheck, IconCreditCard } from "@tabler/icons-react";
 import Alipay from "@thesvg/react/alipay";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 import { EvervaultCard, Icon } from "@/components/effects/evervault-card";
 import { Button } from "@/components/ui/Button";
 import { useAuth } from "@/hooks/useAuth";
 import { getPricingTiers } from "@/lib/plans";
+import { trackFunnelEvent } from "@/lib/telemetry";
 import { useDashboardStore } from "@/stores/dashboard";
 import { activateFabContact } from "@/utils/contact";
 import { PricingModal } from "./PricingModal";
@@ -18,6 +19,7 @@ export function PricingSection({ embedded = false }: { embedded?: boolean }) {
 	const subscription = useDashboardStore((s) => s.subscription);
 	const fetchSubscription = useDashboardStore((s) => s.fetchSubscription);
 	const tiers = getPricingTiers();
+	const sectionRef = useRef<HTMLDivElement>(null);
 
 	const hasActivePaidPlan =
 		isAuthenticated &&
@@ -31,8 +33,25 @@ export function PricingSection({ embedded = false }: { embedded?: boolean }) {
 		}
 	}, [isAuthenticated, subscription, fetchSubscription]);
 
+	useEffect(() => {
+		const el = sectionRef.current;
+		if (!el || typeof IntersectionObserver === "undefined") return;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					trackFunnelEvent("pricing_view");
+					observer.disconnect();
+				}
+			},
+			{ threshold: 0.25 },
+		);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, []);
+
 	return (
 		<div
+			ref={sectionRef}
 			className={
 				embedded
 					? "rounded-xl border border-border bg-surface p-6 sm:p-8"
@@ -147,7 +166,11 @@ export function PricingSection({ embedded = false }: { embedded?: boolean }) {
 									</Button>
 								) : (
 									<PricingModal>
-										<Button variant="primary" className="mt-6 w-full sm:mt-8">
+										<Button
+											variant="primary"
+											className="mt-6 w-full sm:mt-8"
+											onClick={() => trackFunnelEvent("upgrade_click")}
+										>
 											{t("common.get_started")}
 										</Button>
 									</PricingModal>

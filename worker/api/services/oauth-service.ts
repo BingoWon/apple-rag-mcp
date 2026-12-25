@@ -2,6 +2,7 @@
  * OAuth service with unified JWT auth: OAuth login → JWT token generation
  */
 
+import { recordFunnelEvent } from "../../shared/funnel.js";
 import type { Env } from "../../shared/types.js";
 import type { User } from "../types";
 import { getPlanPermissions, getUserPlanType } from "../utils/subscription";
@@ -307,10 +308,12 @@ export class OAuthService {
 				this.env.JWT_SECRET,
 				{ handoff: true, writeUser },
 			);
-			if (!existing)
+			if (!existing) {
+				recordFunnelEvent(this.env.DB, undefined, "signup_completed", "web");
 				await notifyTelegram(
 					`👤 New OAuth Registration\nProvider: ${profile.provider}\nEmail: ${email}${signupSource ? `\nSource: ${signupSource}` : ""}`,
 				);
+			}
 			return token;
 		} catch (error) {
 			if (

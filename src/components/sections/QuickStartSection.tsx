@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent } from "@/components/ui/Card";
 import { supportedClients } from "@/constants/mcpClients";
+import { trackFunnelEvent } from "@/lib/telemetry";
 import { generateCLIInstallPrompt } from "@/utils/agentSetup";
 import { copyText } from "@/utils/clipboard";
 import { generateInstallPrompt } from "@/utils/mcpConfigService";
@@ -18,6 +19,7 @@ export function QuickStartSection() {
 					? generateInstallPrompt({}, i18n.resolvedLanguage)
 					: generateCLIInstallPrompt(i18n.resolvedLanguage),
 			);
+			trackFunnelEvent(mode === "mcp" ? "copy_mcp_prompt" : "copy_cli_prompt");
 			toast.success(t("guide.install_prompt_copied"));
 		} catch {
 			toast.error(t("common.copy_failed"));

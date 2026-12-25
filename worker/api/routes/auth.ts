@@ -4,6 +4,7 @@
 import { createRoute, z } from "@hono/zod-openapi";
 import { getCookie } from "hono/cookie";
 import { extractClientInfo } from "../../services/request-info";
+import { optionalExecutionCtx, recordFunnelEvent } from "../../shared/funnel.js";
 import { authMiddleware } from "../middleware/auth";
 import { AuthService } from "../services/auth-service";
 import type { User } from "../types";
@@ -125,6 +126,7 @@ app.openapi(registerRoute, async (c) => {
 	const result = await authService.registerUser({ ...request, signup_source: signupSource });
 
 	if (result.success) {
+		recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "signup_completed", "web");
 		// Send Telegram notification for successful registration
 		await notifyTelegram(
 			`👤 New User Registration\nEmail: ${request.email}${signupSource ? `\nSource: ${signupSource}` : ""}`,

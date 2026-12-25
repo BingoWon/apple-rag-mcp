@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import type Stripe from "stripe";
 import { z } from "zod";
+import { optionalExecutionCtx, recordFunnelEvent } from "../../shared/funnel.js";
 import { ApiErrorCode } from "../constants/error-codes";
 import { authMiddleware } from "../middleware/auth";
 import { checkoutSession } from "../services/stripe-checkout";
@@ -269,6 +270,7 @@ stripe.openapi(
 					409,
 				);
 
+			recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "checkout_started", "web");
 			return c.json({ success: true as const, data: { url: session.url! } }, 200);
 		} catch (error) {
 			await logger.error(
@@ -638,6 +640,7 @@ async function processWebhookEvent(event: Stripe.Event, stripeClient: Stripe, db
 		case "checkout.session.completed":
 		case "checkout.session.async_payment_succeeded": {
 			const session = event.data.object;
+			recordFunnelEvent(db, undefined, "checkout_completed", "web");
 			return session.mode === "payment"
 				? fulfillPass(db, session)
 				: "Recurring checkout handled by subscription events";

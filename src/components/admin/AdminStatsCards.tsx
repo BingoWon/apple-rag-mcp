@@ -18,6 +18,7 @@ import { TOOL_CHANNELS, type ToolChannel } from "../../../shared/tool-channels";
 import { TrendChart } from "../charts/TrendChart";
 
 import { AdminBilling } from "./AdminBilling";
+import { AdminHealthStrip, AdminInsightsSection } from "./AdminHealthAndFunnel";
 import { AdminModelCosts } from "./AdminModelCosts";
 import { ToolActivityCard } from "./ToolActivityCard";
 import { ToolLatencyCard } from "./ToolLatencyCard";
@@ -320,11 +321,13 @@ export function AdminStatsCards({
 	loading,
 	query,
 	onChannelChange,
+	onRefresh,
 }: {
 	stats: AdminDashboardStats | null;
 	loading: boolean;
 	query: AdminStatsQuery;
 	onChannelChange: (channel?: ToolChannel) => void;
+	onRefresh: () => void;
 }) {
 	const { t, i18n } = useTranslation();
 	const formatCount = (value?: number) =>
@@ -336,6 +339,7 @@ export function AdminStatsCards({
 	}).toString();
 	return (
 		<div className="space-y-8" aria-busy={loading}>
+			<AdminHealthStrip stats={stats} onRefresh={onRefresh} />
 			<section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
 				<h2 className="text-lg font-semibold text-foreground md:col-span-2 xl:col-span-4">
 					{t("admin.audience_title")}
@@ -371,6 +375,7 @@ export function AdminStatsCards({
 				<ToolActivityCard stats={stats} loading={loading} detailQuery={detailQuery} />
 				<ToolLatencyCard stats={stats} loading={loading} detailQuery={detailQuery} />
 			</section>
+			<AdminInsightsSection stats={stats} loading={loading} />
 			<AdminModelCosts stats={stats} channel={query.channel} loading={loading} />
 			<AdminBilling stats={stats} loading={loading} />
 			<section>

@@ -10,15 +10,23 @@ import {
 import { cleanQuerySafely } from "../services/query-cleaner.js";
 import { buildRateLimitMessage, extractClientInfo, searchTrace } from "../services/request-info.js";
 import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
+import { recordFunnelEvent } from "../shared/funnel.js";
 import type { RequestTiming } from "../shared/timing.js";
-import { isAppleUrl } from "../shared/web-url.js";
+import { isAppleUrl, publicUrl } from "../shared/web-url.js";
 import { accountStatus } from "./account.js";
 import { CatalogError } from "./catalog.js";
 import { operationContext } from "./operation-context.js";
-import { PageReadError } from "./page-reader.js";
+import { PageReadError, pageEdgeCacheKey } from "./page-reader.js";
+import { searchCacheKey } from "./rag.js";
 import type { FetchLogEntry, SearchLogEntry } from "./tool-call-logger.js";
 import { fetchOutput, searchOutput } from "./tool-results.js";
-import type { AuthContext, RateLimitResult, Services } from "./types.js";
+import type {
+	AuthContext,
+	CachedSearchPayload,
+	PageResult,
+	RateLimitResult,
+	Services,
+} from "./types.js";
 
 export type Operation = "search" | "fetch" | "browse";
 const BROWSE_CACHE_TTL_SECONDS = 300;
@@ -82,7 +90,7 @@ export class ToolService {
 		const data = parsed.data;
 		const start = Date.now();
 		const context = operationContext(auth, request, channel);
-		const { ip } = extractClientInfo(request);
+		const { ip, country } = extractClientInfo(request);
 		const actualQuery = "query" in data ? cleanQuerySafely(data.query) : undefined;
 		const log = (
 			details: Partial<SearchLogEntry & FetchLogEntry> & { outcome: SearchLogEntry["outcome"] },
@@ -90,9 +98,44 @@ export class ToolService {
 			logOperation(this.services.logger, name, input, auth, request, {
 				...context,
 				responseTimeMs: Date.now() - start,
+				timingMs: timing?.toCompactJson() ?? null,
 				...details,
 				actualQuery,
 			});
+
+		// Speculatively start read-only edge cache lookups in parallel with D1 quota checks.
+		// Cached payloads are strictly discarded if quota is denied.
+		const browseCacheKey =
+			"depth" in data && !data.revision
+				? JSON.stringify([data.url ?? "", data.depth, data.page, data.limit])
+				: null;
+		const prefetchedBrowse = browseCacheKey
+			? readEdgeJsonWithStale<BrowseData>("browse-v2", browseCacheKey)
+			: undefined;
+		const trimmedSearchQuery = actualQuery?.trim();
+		const prefetchedSearch =
+			"query" in data && trimmedSearchQuery && trimmedSearchQuery.length <= 10000
+				? readEdgeJsonWithStale<CachedSearchPayload>(
+						"search-v2",
+						searchCacheKey(
+							country ?? undefined,
+							Math.min(Math.max(data.result_count ?? 4, 1), 10),
+							trimmedSearchQuery,
+						),
+					)
+				: undefined;
+		let prefetchedPage: ReturnType<typeof readEdgeJsonWithStale<PageResult>> | undefined;
+		if (!("depth" in data) && !("query" in data)) {
+			try {
+				prefetchedPage = readEdgeJsonWithStale<PageResult>(
+					"page-v2",
+					pageEdgeCacheKey(publicUrl(data.url)),
+				);
+			} catch {
+				// Invalid URL will be rejected cleanly by PageReader.getPage
+			}
+		}
+
 		let quota: RateLimitResult | undefined;
 		try {
 			signal.throwIfAborted();
@@ -101,6 +144,7 @@ export class ToolService {
 			timing?.add("quota", Date.now() - quotaStart);
 			signal.throwIfAborted();
 			if (!quota.allowed) {
+				recordFunnelEvent(this.services.db, this.services.ctx, "rate_limit_hit", channel);
 				log({ outcome: "limited", statusCode: 429, reason: "RATE_LIMIT_EXCEEDED" });
 				return {
 					ok: false,
@@ -117,17 +161,16 @@ export class ToolService {
 			}
 			let result: SearchOutput | FetchOutput | BrowseOutput;
 			if ("depth" in data) {
-				const browseCacheKey = data.revision
-					? null
-					: JSON.stringify([data.url ?? "", data.depth, data.page, data.limit]);
 				let listing: BrowseData | null = null;
 				let staleListing: BrowseData | null = null;
-				if (browseCacheKey) {
+				let browseCacheHit = false;
+				if (prefetchedBrowse) {
 					const cacheStart = Date.now();
-					const cached = await readEdgeJsonWithStale<BrowseData>("browse-v2", browseCacheKey);
+					const cached = await prefetchedBrowse;
 					signal.throwIfAborted();
 					if (cached.state === "fresh") {
 						listing = cached.value;
+						browseCacheHit = true;
 						timing?.add("cache", Date.now() - cacheStart, "browse");
 					} else if (cached.state === "stale") {
 						staleListing = cached.value;
@@ -153,6 +196,7 @@ export class ToolService {
 						if (staleListing && !signal.aborted && !(error instanceof CatalogError)) {
 							timing?.add("cache", 0, "stale");
 							listing = staleListing;
+							browseCacheHit = true;
 						} else {
 							throw error;
 						}
@@ -164,7 +208,12 @@ export class ToolService {
 					outcome: "success",
 					account: accountStatus(auth, quota, channel),
 				};
-				log({ outcome: "success", statusCode: 200, resultCount: listing.items.length });
+				log({
+					outcome: "success",
+					statusCode: 200,
+					resultCount: listing.items.length,
+					cacheHit: browseCacheHit,
+				});
 			} else if ("query" in data) {
 				const rag = await this.services.rag.query({
 					query: actualQuery!,
@@ -173,6 +222,7 @@ export class ToolService {
 					startedAt: start,
 					signal,
 					timing,
+					prefetchedCache: prefetchedSearch,
 				});
 				signal.throwIfAborted();
 				result = searchOutput(rag, accountStatus(auth, quota, channel));
@@ -181,9 +231,17 @@ export class ToolService {
 					statusCode: 200,
 					resultCount: rag.count,
 					reason: rag.degradations.join(",") || null,
+					cacheHit: rag.cacheHit ?? false,
+					top1Score: rag.top1Score ?? null,
 				});
 			} else {
-				const page = await this.services.pages.getPage(data.url, signal, timing, quota.planType);
+				const page = await this.services.pages.getPage(
+					data.url,
+					signal,
+					timing,
+					quota.planType,
+					prefetchedPage,
+				);
 				signal.throwIfAborted();
 				result = fetchOutput(data.url, page, accountStatus(auth, quota, channel));
 				log({

@@ -32,6 +32,7 @@ import type { WaitUntilContext } from "./services/d1-utils.js";
 import { runScheduledDigests } from "./services/doc-digest.js";
 import { createServices } from "./services/index.js";
 import { maintainUsage } from "./services/usage-retention";
+import { recordFunnelEvent } from "./shared/funnel.js";
 import { setGlobalAlertUrl } from "./shared/logger.js";
 import { probeOpenProviderCircuits } from "./shared/provider-circuit.js";
 import type { Env } from "./shared/types.js";
@@ -79,6 +80,7 @@ async function handleMCPRequest(c: {
 		() => createServices(c.env, c.executionCtx, "mcp"),
 		(request) =>
 			new AuthMiddleware(c.env.DB, c.executionCtx, c.env.JWT_SECRET).optionalAuth(request),
+		(event) => recordFunnelEvent(c.env.DB, c.executionCtx, event, "mcp"),
 	);
 	const response = handler.handleRequest(c.req.raw);
 	c.executionCtx.waitUntil(response.catch(() => {}));
