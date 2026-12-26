@@ -86,6 +86,51 @@ export function extractSymbolCandidates(query: string): string[] {
 	return keys;
 }
 
+// DocC indexes nested types by their full name. Prefer explicit paths to
+// adjacent type names, with a separate budget from standalone symbols.
+export function qualifiedTypeNames(query: string): string[] {
+	const keys = new Set<string>();
+	const add = (name: string) => {
+		if (name.length <= 120 && keys.size < 4) keys.add(name.toLowerCase());
+	};
+	for (const [name] of query.matchAll(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b/g)) {
+		const parts = name.split(".");
+		add(name);
+		if (parts.length > 2) {
+			// A framework prefix or a trailing method may not be part of the title.
+			add(parts.slice(1).join("."));
+			add(parts.slice(0, -1).join("."));
+		}
+		if (keys.size === 4) break;
+	}
+	let previous = "";
+	let end = 0;
+	for (const token of query.matchAll(/\b[A-Z]\w+\b/g)) {
+		if (keys.size === 4) break;
+		if (previous && /^\s+$/.test(query.slice(end, token.index))) {
+			add(`${previous}.${token[0]}`);
+		}
+		previous = token[0];
+		end = token.index + previous.length;
+	}
+	return [...keys];
+}
+
+// An aborted read must not rebuild the pool or cancel other tools in the
+// same MCP batch. The request owner closes the pool once all tools settle.
+async function waitForRead<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return pending;
+	const stopped = Promise.withResolvers<never>();
+	const abort = () => stopped.reject(signal.reason);
+	if (signal.aborted) abort();
+	else signal.addEventListener("abort", abort, { once: true });
+	try {
+		return await Promise.race([pending, stopped.promise]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
+}
+
 /**
  * Build a sanitized PostgreSQL `to_tsquery('simple', ...)` OR expression for long
  * multi-word queries (>= 4 words) so strict AND misses still retrieve top candidates.
@@ -165,12 +210,15 @@ export class DatabaseService {
 
 	private async withReconnect<T>(
 		operation: (sql: ReturnType<typeof postgres>) => Promise<T>,
+		signal?: AbortSignal,
 	): Promise<T> {
 		let current = this.sql;
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			try {
-				return await operation(current);
+				signal?.throwIfAborted();
+				return await waitForRead(operation(current), signal);
 			} catch (error) {
+				signal?.throwIfAborted();
 				if (!isTransientPostgresConnectionError(error)) throw error;
 				// Hard connect timeouts already waited 5s; allow 1 fast retry (~10.3s total) instead of hanging 20s+.
 				const maxAttempts = isConnectTimeoutError(error) ? 2 : 3;
@@ -180,7 +228,7 @@ export class DatabaseService {
 				logger.warn(
 					`PostgreSQL connection error (attempt ${attempt}/${maxAttempts}), rebuilding pool in ${delayMs}ms: ${String(error)}`,
 				);
-				await new Promise((resolve) => setTimeout(resolve, delayMs));
+				await waitForRead(new Promise((resolve) => setTimeout(resolve, delayMs)), signal);
 				current = await this.rebuildClient(current);
 			}
 		}
@@ -209,6 +257,7 @@ export class DatabaseService {
 	        ORDER BY embedding <=> ${vectorLiteral}::halfvec
 	        LIMIT ${resultCount}
 	      `,
+				options.signal,
 			);
 
 			return results.map((row) => ({
@@ -221,6 +270,7 @@ export class DatabaseService {
 				total_chunks: row.total_chunks as number,
 			}));
 		} catch (error) {
+			options.signal?.throwIfAborted();
 			logger.warn(
 				`Database semantic search failed (operation: semantic_search, embeddingDimensions: ${queryEmbedding.length}, resultCount: ${resultCount}): ${String(error)}`,
 			);
@@ -235,70 +285,62 @@ export class DatabaseService {
 	 */
 	async keywordSearch(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
 		const { resultCount = 5 } = options;
-		const symbolKeys = extractSymbolCandidates(query);
+		const qualified = qualifiedTypeNames(query);
+		const symbolKeys = [...new Set([...qualified, ...extractSymbolCandidates(query)])];
 		const relaxedTsQuery = buildRelaxedTsQuery(query);
 		const candidateLimit = Math.max(64, resultCount * 8);
 
 		try {
 			const results = await this.withReconnect((sql) => {
-				const symbolFilter =
-					symbolKeys.length <= 1
-						? sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ${symbolKeys[0] ?? ""}`
-						: sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1)) = ANY(ARRAY(SELECT jsonb_array_elements_text(${sql.json(symbolKeys)})))`;
-
-				if (relaxedTsQuery) {
-					return sql`
-	        WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects), exact AS MATERIALIZED (
- SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND ${symbolFilter}
- ORDER BY length(url),url,id LIMIT ${resultCount}
- ), candidates AS MATERIALIZED (
- SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ plainto_tsquery('simple',${query})
- AND url NOT IN (SELECT url FROM retired)
- AND (SELECT count(*) FROM exact)<${resultCount}
- LIMIT ${candidateLimit}
- ), relaxed AS MATERIALIZED (
- SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ to_tsquery('simple',${relaxedTsQuery})
- AND url NOT IN (SELECT url FROM retired)
- AND (SELECT count(*) FROM exact)+(SELECT count(*) FROM candidates)<${resultCount}
- LIMIT ${candidateLimit}
- ), ranked AS (
- SELECT exact.*,2 AS tier,0::real AS score FROM exact
- UNION ALL
- SELECT c.*,1,ts_rank_cd(to_tsvector('simple',COALESCE(c.title,'') || ' ' || c.content),plainto_tsquery('simple',${query}))
- FROM candidates c WHERE NOT EXISTS(SELECT 1 FROM exact WHERE exact.id=c.id)
- UNION ALL
- SELECT r.*,0,ts_rank_cd(to_tsvector('simple',COALESCE(r.title,'') || ' ' || r.content),to_tsquery('simple',${relaxedTsQuery}))
- FROM relaxed r WHERE NOT EXISTS(SELECT 1 FROM exact WHERE exact.id=r.id) AND NOT EXISTS(SELECT 1 FROM candidates WHERE candidates.id=r.id)
- )
- SELECT id,url,title,content,chunk_index,total_chunks FROM ranked
- ORDER BY tier DESC,score DESC,length(url),url,chunk_index,id LIMIT ${resultCount}
-	      `;
-				}
-
+				// Match the expression in idx_chunks_symbol exactly. JSON arrays also work
+				// through Hyperdrive with type discovery disabled.
+				const symbol = sql`lower(split_part(regexp_replace(split_part(title, chr(10), 1), '^[^:]+: ', ''), '(', 1))`;
+				const matches = (keys: string[]) =>
+					keys.length <= 1
+						? sql`${symbol} = ${keys[0] ?? ""}`
+						: sql`${symbol} = ANY(ARRAY(SELECT jsonb_array_elements_text(${sql.json(keys)})))`;
+				const priority = qualified.length
+					? sql`CASE WHEN ${matches(qualified)} THEN 3 ELSE 2 END`
+					: sql`2`;
+				const strict = sql`plainto_tsquery('simple', ${query})`;
+				const relaxed = relaxedTsQuery
+					? sql`to_tsquery('simple', ${relaxedTsQuery})`
+					: sql`NULL::tsquery`;
 				return sql`
-	        WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects), exact AS MATERIALIZED (
- SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE url NOT IN (SELECT url FROM retired) AND chunk_index=0 AND title IS NOT NULL AND ${symbolFilter}
- ORDER BY length(url),url,id LIMIT ${resultCount}
- ), candidates AS MATERIALIZED (
- SELECT id,url,title,content,chunk_index,total_chunks FROM chunks
- WHERE to_tsvector('simple',COALESCE(title,'') || ' ' || content) @@ plainto_tsquery('simple',${query})
- AND url NOT IN (SELECT url FROM retired)
- AND (SELECT count(*) FROM exact)<${resultCount}
- LIMIT ${candidateLimit}
- ), ranked AS (
- SELECT exact.*,true AS symbol,0::real AS score FROM exact
- UNION ALL
- SELECT c.*,false,ts_rank_cd(to_tsvector('simple',COALESCE(c.title,'') || ' ' || c.content),plainto_tsquery('simple',${query}))
- FROM candidates c WHERE NOT EXISTS(SELECT 1 FROM exact WHERE exact.id=c.id)
- )
- SELECT id,url,title,content,chunk_index,total_chunks FROM ranked
- ORDER BY symbol DESC,score DESC,length(url),url,chunk_index,id LIMIT ${resultCount}
-	      `;
-			});
+					WITH retired AS MATERIALIZED (SELECT url FROM resolved_doc_redirects),
+					exact AS MATERIALIZED (
+						SELECT id, url, title, content, chunk_index, total_chunks, ${priority} AS tier
+						FROM chunks
+						WHERE chunk_index = 0 AND title IS NOT NULL AND ${matches(symbolKeys)}
+							AND url NOT IN (SELECT url FROM retired)
+						ORDER BY tier DESC, length(url), url, id LIMIT ${resultCount}
+					), candidates AS MATERIALIZED (
+						SELECT id, url, title, content, chunk_index, total_chunks FROM chunks
+						WHERE to_tsvector('simple', COALESCE(title, '') || ' ' || content) @@ ${strict}
+							AND url NOT IN (SELECT url FROM retired)
+							AND (SELECT count(*) FROM exact) < ${resultCount}
+						LIMIT ${candidateLimit}
+					), relaxed AS MATERIALIZED (
+						SELECT id, url, title, content, chunk_index, total_chunks FROM chunks
+						WHERE to_tsvector('simple', COALESCE(title, '') || ' ' || content) @@ ${relaxed}
+							AND url NOT IN (SELECT url FROM retired)
+							AND (SELECT count(*) FROM exact) + (SELECT count(*) FROM candidates c
+								WHERE NOT EXISTS (SELECT FROM exact e WHERE e.id = c.id)) < ${resultCount}
+						LIMIT ${candidateLimit}
+					), ranked AS (
+						SELECT exact.*, 0::real AS score FROM exact
+						UNION ALL
+						SELECT c.*, 1, ts_rank_cd(to_tsvector('simple', COALESCE(c.title, '') || ' ' || c.content), ${strict})
+						FROM candidates c WHERE NOT EXISTS (SELECT FROM exact WHERE exact.id = c.id)
+						UNION ALL
+						SELECT r.*, 0, ts_rank_cd(to_tsvector('simple', COALESCE(r.title, '') || ' ' || r.content), ${relaxed})
+						FROM relaxed r WHERE NOT EXISTS (SELECT FROM exact WHERE exact.id = r.id)
+							AND NOT EXISTS (SELECT FROM candidates WHERE candidates.id = r.id)
+					)
+					SELECT id, url, title, content, chunk_index, total_chunks FROM ranked
+					ORDER BY tier DESC, score DESC, length(url), url, chunk_index, id LIMIT ${resultCount}
+				`;
+			}, options.signal);
 
 			return results.map((row) => ({
 				id: row.id as string,
@@ -310,6 +352,7 @@ export class DatabaseService {
 				total_chunks: row.total_chunks as number,
 			}));
 		} catch (error) {
+			options.signal?.throwIfAborted();
 			logger.warn(
 				`Database keyword search failed (operation: keyword_search, query: ${query.substring(0, 50)}, resultCount: ${resultCount}): ${String(error)}`,
 			);

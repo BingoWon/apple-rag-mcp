@@ -64,7 +64,7 @@ export class SearchEngine {
 
 		// When lexical/exact-symbol search already returned enough candidates, cap how long
 		// a degraded embedding provider may stall the request before proceeding to reranking.
-		const keywordPromise = this.getKeywordCandidates(query, candidateCount, timing).then(
+		const keywordPromise = this.getKeywordCandidates(query, candidateCount, timing, signal).then(
 			(results) => {
 				if (
 					!semanticSettled &&
@@ -191,16 +191,14 @@ export class SearchEngine {
 		timing?.add("embed", Date.now() - embedStart, providerDesc);
 		signal?.throwIfAborted();
 		deadlineSignal?.throwIfAborted();
-		const vecStart = Date.now();
+
 		const vectorSignal =
 			signal && deadlineSignal
 				? AbortSignal.any([signal, deadlineSignal])
 				: (signal ?? deadlineSignal);
-		const results = await this.database.semanticSearch(queryEmbedding, {
-			resultCount,
-			signal: vectorSignal,
-		});
-		timing?.add("vec", Date.now() - vecStart);
+		const retrieve = () =>
+			this.database.semanticSearch(queryEmbedding, { resultCount, signal: vectorSignal });
+		const results = await (timing ? timing.measure("vec", retrieve) : retrieve());
 
 		logger.info(
 			`Semantic search completed (${((Date.now() - startTime) / 1000).toFixed(1)}s): ${results.length} results`,
@@ -216,11 +214,11 @@ export class SearchEngine {
 		query: string,
 		resultCount: number,
 		timing?: RequestTiming,
+		signal?: AbortSignal,
 	): Promise<SearchResult[]> {
 		const startTime = Date.now();
-
-		const results = await this.database.keywordSearch(query, { resultCount });
-		timing?.add("kw", Date.now() - startTime);
+		const retrieve = () => this.database.keywordSearch(query, { resultCount, signal });
+		const results = await (timing ? timing.measure("kw", retrieve) : retrieve());
 
 		logger.info(
 			`Keyword search completed (${((Date.now() - startTime) / 1000).toFixed(1)}s): ${results.length} results`,

@@ -16,6 +16,7 @@ import { createModelUsageRecorder, type EmbeddingAttempt } from "./model-usage.j
 import { RerankerService, rankingRoute } from "./reranker.js";
 import { SearchEngine } from "./search-engine.js";
 
+export const SEARCH_CACHE = "search-v3";
 const SEARCH_CACHE_TTL_SECONDS = 180;
 const SEARCH_STALE_TTL_SECONDS = 86_400;
 
@@ -24,7 +25,7 @@ export function searchCacheKey(
 	resultCount: number,
 	trimmedQuery: string,
 ): string {
-	return JSON.stringify([rankingRoute(country), resultCount, trimmedQuery.toLowerCase()]);
+	return JSON.stringify([rankingRoute(country), resultCount, trimmedQuery]);
 }
 
 export class RAGService {
@@ -61,7 +62,7 @@ export class RAGService {
 		const cacheStart = Date.now();
 		const cached = request.prefetchedCache
 			? await request.prefetchedCache
-			: await readEdgeJsonWithStale<CachedSearchPayload>("search-v2", cacheKey);
+			: await readEdgeJsonWithStale<CachedSearchPayload>(SEARCH_CACHE, cacheKey);
 		signal?.throwIfAborted();
 		if (
 			cached.state === "fresh" &&
@@ -118,7 +119,7 @@ export class RAGService {
 			);
 			if (search.degradations.length === 0 && results.length > 0) {
 				writeEdgeJsonWithStale(
-					"search-v2",
+					SEARCH_CACHE,
 					cacheKey,
 					{
 						results,

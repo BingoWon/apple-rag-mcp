@@ -17,7 +17,7 @@ import { accountStatus } from "./account.js";
 import { CatalogError } from "./catalog.js";
 import { operationContext } from "./operation-context.js";
 import { PageReadError, pageEdgeCacheKey } from "./page-reader.js";
-import { searchCacheKey } from "./rag.js";
+import { SEARCH_CACHE, searchCacheKey } from "./rag.js";
 import type { FetchLogEntry, SearchLogEntry } from "./tool-call-logger.js";
 import { fetchOutput, searchOutput } from "./tool-results.js";
 import type {
@@ -116,7 +116,7 @@ export class ToolService {
 		const prefetchedSearch =
 			"query" in data && trimmedSearchQuery && trimmedSearchQuery.length <= 10000
 				? readEdgeJsonWithStale<CachedSearchPayload>(
-						"search-v2",
+						SEARCH_CACHE,
 						searchCacheKey(
 							country ?? undefined,
 							Math.min(Math.max(data.result_count ?? 4, 1), 10),

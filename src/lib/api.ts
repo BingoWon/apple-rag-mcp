@@ -230,7 +230,21 @@ class ApiClient {
 	}
 
 	async getUpdatesSummary(signal?: AbortSignal) {
-		return this.get<UpdatesSummaryResponse>("/updates/summary", { signal });
+		const response = await this.get<UpdatesSummaryResponse>("/updates/summary", { signal });
+		const summary = response.data;
+		if (
+			response.success &&
+			(!summary?.heartbeat ||
+				!Number.isFinite(summary.heartbeat.scanned_24h) ||
+				!Number.isFinite(summary.heartbeat.changed_24h) ||
+				!Array.isArray(summary.top_frameworks_7d) ||
+				!Array.isArray(summary.top_frameworks_30d) ||
+				[summary.latest_daily, summary.latest_weekly].some(
+					(digest) => digest != null && (!digest.content_en || !digest.content_zh),
+				))
+		)
+			throw new ApiError("Incomplete updates summary", 200);
+		return response;
 	}
 
 	async getUpdatesFeed(

@@ -1,5 +1,6 @@
 import {
 	type BillingDestination,
+	billingDestination,
 	type CollectionHealth,
 	collectionHealth,
 	collectionIssues,
@@ -27,7 +28,7 @@ export async function inspectDestination(key: string): Promise<BillingDestinatio
 			{ limit: 100 },
 			{ timeout: 6000, maxNetworkRetries: 0 },
 		);
-		let found = false;
+		let state: BillingDestination = "missing";
 		for (const endpoint of endpoints.data) {
 			const url = new URL(endpoint.url);
 			if (
@@ -35,14 +36,14 @@ export async function inspectDestination(key: string): Promise<BillingDestinatio
 				url.pathname.replace(/\/$/, "") !== "/api/stripe/webhook"
 			)
 				continue;
-			found = true;
-			if (
-				endpoint.status === "enabled" &&
-				endpoint.enabled_events.some((e) => e === "*" || e === "invoice.paid")
-			)
-				return "enabled";
+			if (endpoint.status !== "enabled") {
+				if (state === "missing") state = "endpoint_disabled";
+				continue;
+			}
+			if (endpoint.enabled_events.some((e) => e === "*" || e === "invoice.paid")) return "enabled";
+			state = "event_missing";
 		}
-		return endpoints.has_more ? "unverified" : found ? "disabled" : "missing";
+		return endpoints.has_more ? "unverified" : state;
 	} catch {
 		return "unverified";
 	}
@@ -50,9 +51,12 @@ export async function inspectDestination(key: string): Promise<BillingDestinatio
 
 async function monitorBilling(env: Env, now: number) {
 	const last = await env.DB.prepare(
-		"SELECT checked_at FROM service_health WHERE service='invoice_destination'",
-	).first<{ checked_at: number }>();
-	if (last && now - last.checked_at < 24 * 3600_000) return;
+		"SELECT checked_at,json_extract(payload,'$') AS status FROM service_health WHERE service='invoice_destination'",
+	).first<{ checked_at: number; status: unknown }>();
+	if (last && billingDestination.safeParse(last.status).success) {
+		const interval = last.status === "enabled" ? 24 : 1;
+		if (now - last.checked_at < interval * 3_600_000) return;
+	}
 	await store(env.DB, "invoice_destination", await inspectDestination(env.STRIPE_SECRET_KEY), now);
 }
 

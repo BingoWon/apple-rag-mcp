@@ -7,6 +7,36 @@ export interface ChartBucket {
 	tooltipLabel: string;
 }
 
+// Reduce tick density only when labels would collide. The data, crosshair
+// and export retain every bucket at its original position.
+function categoryTicks(
+	buckets: readonly ChartBucket[],
+	indexToX: (index: number) => number,
+	width: number,
+	band: boolean,
+) {
+	const ticks = buckets.flatMap((bucket, index) => {
+		if (!bucket.axisLabel) return [];
+		const x = indexToX(index);
+		// Tabular digits are about 7px at 11px. Allow a full em for CJK dates.
+		const labelWidth = bucket.axisLabel.replace(/[^ -~]/g, "00").length * 7;
+		const first = !band && index === 0 && buckets.length > 1;
+		const last = !band && index === buckets.length - 1 && buckets.length > 1;
+		const anchor = first ? "start" : last || x + labelWidth / 2 > width ? "end" : "middle";
+		const left = x - (anchor === "start" ? 0 : anchor === "end" ? labelWidth : labelWidth / 2);
+		return [{ bucket, index, x, anchor, left, right: left + labelWidth } as const];
+	});
+	for (let count = ticks.length; count >= 2; count--) {
+		const visible = Array.from(
+			{ length: count },
+			(_, i) => ticks[Math.round((i * (ticks.length - 1)) / (count - 1))],
+		);
+		if (visible.every((tick, i) => i === 0 || tick.left >= visible[i - 1].right + 6))
+			return visible;
+	}
+	return ticks.slice(-1);
+}
+
 export interface ChartSeries {
 	name: string;
 	color: string;
@@ -553,18 +583,8 @@ export function SvgChart({
 				)}
 
 				{/* X-axis category labels */}
-				{buckets.map((bucket, index) => {
-					if (!bucket.axisLabel) return null;
-					const x = indexToX(index);
-					const anchor =
-						!isBandMode && count > 1
-							? index === 0
-								? "start"
-								: index === count - 1
-									? "end"
-									: "middle"
-							: "middle";
-					return (
+				{categoryTicks(buckets, indexToX, size.width, isBandMode).map(
+					({ bucket, index, x, anchor }) => (
 						<text
 							key={bucket.date ?? `${bucket.tooltipLabel}-${index}`}
 							x={x}
@@ -576,8 +596,8 @@ export function SvgChart({
 						>
 							{bucket.axisLabel}
 						</text>
-					);
-				})}
+					),
+				)}
 
 				{/* Pointer hit area */}
 				<rect

@@ -15,7 +15,13 @@ export const collectionHealth = z.object({
 	missing_ticks: z.number(),
 });
 export type CollectionHealth = z.infer<typeof collectionHealth>;
-export const billingDestination = z.enum(["enabled", "disabled", "missing", "unverified"]);
+export const billingDestination = z.enum([
+	"enabled",
+	"endpoint_disabled",
+	"event_missing",
+	"missing",
+	"unverified",
+]);
 export type BillingDestination = z.infer<typeof billingDestination>;
 
 export function collectionIssues(data: CollectionHealth | null, now: number) {

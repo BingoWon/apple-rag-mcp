@@ -44,7 +44,7 @@ jobs:
             BASE="${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}"
             if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
               CHANGED_FILES=$(git diff --name-only "$BASE" HEAD)
-              if echo "$CHANGED_FILES" | grep -Eq '^(packages/cli/|worker/cli/|shared/|skills/|\.github/scripts/|pnpm-lock\.yaml)'; then
+              if echo "$CHANGED_FILES" | grep -Eq '^(packages/cli/|worker/cli/|shared/|skills/|\.github/scripts/|\.github/workflows/ci\.yml$|pnpm-lock\.yaml)'; then
                 CLI_CHANGED="true"
               fi
             else
@@ -98,31 +98,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/create-release.mjs
 
-  cli-portability:
+  cli-macos:
     needs: [check]
     if: needs.check.outputs.cli_changed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            node: 24
-          - os: windows-latest
-            node: 26
-    runs-on: ${{ matrix.os }}
-    steps:
+    runs-on: macos-latest
+    env:
+      CLI_NODE_VERSION: "24"
+    steps: &cli-portability
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: ${{ env.CLI_NODE_VERSION }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:cli && node packages/cli/dist/cli.js --version && node packages/cli/dist/cli.js --help
 
+  cli-windows:
+    needs: [check]
+    if: needs.check.outputs.cli_changed == 'true'
+    runs-on: windows-latest
+    env:
+      CLI_NODE_VERSION: "26"
+    steps: *cli-portability
+
   publish-cli:
-    needs: [check, cli-portability]
-    if: ${{ !failure() && !cancelled() && needs.check.outputs.publish_cli == 'true' }}
+    needs: [check, cli-macos, cli-windows]
+    if: >-
+      needs.check.outputs.publish_cli == 'true' &&
+      needs.cli-macos.result == 'success' &&
+      needs.cli-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
