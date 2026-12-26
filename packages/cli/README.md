@@ -1,6 +1,6 @@
 # Apple RAG CLI
 
-Your shell-based agent can search Apple developer docs and WWDC transcripts, browse SwiftUI and UIKit by topic, and read full source pages. The CLI gives it the same three tools as MCP. Both connections share one account, subscription, and usage allowance. Requires Node.js 22.20+.
+Your shell-based agent can search Apple developer docs and WWDC transcripts, browse Apple frameworks by topic, and read full source pages. The CLI gives it the same three tools as MCP. Both connections share one account, subscription, and usage allowance. Requires Node.js 22.20+.
 
 ```sh
 npm install -g apple-rag-cli

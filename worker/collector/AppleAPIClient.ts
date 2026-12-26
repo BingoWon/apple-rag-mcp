@@ -1,5 +1,6 @@
+import { extractHtmlMarkdown } from "../shared/html-markdown.js";
 import { readText } from "../shared/read-text.js";
-import { normalizeAppleUrl } from "../shared/url-utils.js";
+import { isStreamingSpec, normalizeAppleUrl } from "../shared/url-utils.js";
 import { docLayout } from "./doc-layout";
 import {
 	decodeHtmlEntities,
@@ -13,6 +14,7 @@ import {
 import type { AppleAPIResponse, BatchResult, DatabaseRecord, VideoContent } from "./types/index.js";
 import { BatchErrorHandler } from "./utils/batch-error-handler.js";
 
+type DocumentResult = BatchResult<AppleAPIResponse> & { html?: VideoContent };
 type VideoRecord = Pick<DatabaseRecord, "url" | "subtitle_progress">;
 type VideoResult = BatchResult<VideoContent | SubtitleProgress>;
 
@@ -164,8 +166,8 @@ class AppleAPIClient {
 		urls: string[],
 		signal?: AbortSignal,
 		etags?: ReadonlyMap<string, string | null>,
-	): Promise<BatchResult<AppleAPIResponse>[]> {
-		const results = new Array<BatchResult<AppleAPIResponse>>(urls.length);
+	): Promise<DocumentResult[]> {
+		const results = new Array<DocumentResult>(urls.length);
 		let nextIndex = 0;
 		const concurrency = Math.min(6, urls.length);
 
@@ -185,10 +187,12 @@ class AppleAPIClient {
 		documentUrl: string,
 		signal?: AbortSignal,
 		etag?: string | null,
-	): Promise<BatchResult<AppleAPIResponse>> {
+	): Promise<DocumentResult> {
 		try {
-			const url = this.convertUrlToJsonApi(documentUrl);
+			const html = isStreamingSpec(new URL(documentUrl));
+			const url = html ? documentUrl : this.convertUrlToJsonApi(documentUrl);
 			const headers: Record<string, string> = { ...AppleAPIClient.DEFAULT_HEADERS };
+			if (html) headers.Accept = "text/html";
 			if (etag) {
 				headers["If-None-Match"] = etag;
 			}
@@ -209,8 +213,16 @@ class AppleAPIClient {
 				};
 			}
 
+			if (html && (response.status === 301 || response.status === 308)) {
+				await response.body?.cancel();
+				const location = response.headers.get("location");
+				const redirectTo = location && normalizeAppleUrl(new URL(location, url).href);
+				if (redirectTo && redirectTo !== url) return { url, data: null, redirectTo };
+				throw new Error("UNSUPPORTED_DOCUMENT:Unrecognized HTML redirect");
+			}
 			if (AppleAPIClient.PERMANENT_ERROR_CODES.includes(response.status)) {
 				await response.body?.cancel();
+				if (html) throw new Error(`PERMANENT_ERROR:${response.status}:${documentUrl}`);
 				// A missing JSON representation is not proof that the original page was removed.
 				const page = await fetch(documentUrl, {
 					signal: signal ?? AbortSignal.timeout(AppleAPIClient.PAGE_FETCH_TIMEOUT_MS),
@@ -244,7 +256,24 @@ class AppleAPIClient {
 
 			const responseEtag = response.headers.get("etag");
 			const lastModified = response.headers.get("last-modified");
-			const data = JSON.parse(await readText(response)) as AppleAPIResponse;
+			if (html) {
+				if (!response.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+					await response.body?.cancel();
+					throw Error("UNSUPPORTED_DOCUMENT:Expected HTML");
+				}
+				const parsed = extractHtmlMarkdown(await readText(response, 2_000_000), documentUrl);
+				if (!parsed?.title || parsed.markdown.endsWith("[Truncated]"))
+					throw Error("UNSUPPORTED_DOCUMENT:Incomplete HTML");
+				return {
+					url: documentUrl,
+					data: null,
+					html: { title: parsed.title, content: parsed.markdown },
+					etag: responseEtag,
+					lastModified,
+				};
+			}
+			// Some official symbol references exceed 4 MB. Keep the generic reader bounded.
+			const data = JSON.parse(await readText(response, 6_000_000)) as AppleAPIResponse;
 			if (!docLayout(data)) throw new Error("UNSUPPORTED_DOCUMENT:No readable sections");
 			return {
 				url: documentUrl,

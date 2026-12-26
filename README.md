@@ -28,7 +28,7 @@ Powered by [<img src="./public/typesafe-logo.webp" alt="" width="16" height="16"
 
 <br>
 
-| `376,000+` | `1,400+` | `395,000+` | `Every 5 min` |
+| `380,000+` | `1,400+` | `400,000+` | `Every 5 min` |
 | :---: | :---: | :---: | :---: |
 | **Apple Doc Pages** | **WWDC Transcripts** | **Indexed Chunks** | **[Radar Batch Interval](https://apple-rag.com/updates)** |
 
@@ -119,7 +119,7 @@ Both MCP and CLI expose the same focused surface so agents pull only the officia
 | Tool | Purpose | Example |
 | --- | --- | --- |
 | `search` | Hybrid keyword + semantic search across Apple docs & WWDC transcripts (English queries) | `apple-rag search "StoreKit Transaction currentEntitlements" --limit 4` |
-| `browse` | Explore SwiftUI & UIKit topic trees without guessing documentation URLs | `apple-rag browse "https://developer.apple.com/documentation/swiftui/view" --depth 1` |
+| `browse` | Explore Apple frameworks by topic without guessing documentation URLs | `apple-rag browse "https://developer.apple.com/documentation/swiftui/view" --depth 1` |
 | `fetch` | Read full documentation or supported public webpages with source & retrieval provenance | `apple-rag fetch "https://developer.apple.com/documentation/swiftui"` |
 
 ```text

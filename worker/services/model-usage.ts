@@ -1,5 +1,4 @@
 import type { EmbeddingAttempts } from "../../shared/embedding-attempt";
-export const MICROSOFT_DECISION_MODEL = "microsoft/microsoft-decision-1.1";
 
 export type EmbeddingAttempt = EmbeddingAttempts[number] & {
 	/** Compact, redacted upstream error reason (logged/alerted in memory, not persisted to D1). */
@@ -10,6 +9,9 @@ export interface ModelUsageEvent {
 	category: "jev" | "embedding" | "reranking";
 	model?: string;
 	provider?: string;
+	operationId?: string;
+	attemptNo?: number;
+	timeoutMs?: number;
 	elapsedMs?: number;
 	attemptOutcome?: string;
 	httpStatus?: number;
@@ -69,10 +71,10 @@ export function createModelUsageRecorder(
 								event.currency ?? null,
 								event.costNanos ?? null,
 								event.costSource ?? null,
-								requestId ?? null,
+								requestId ?? event.operationId ?? null,
 								event.attempt?.provider ?? event.provider ?? null,
-								event.attempt?.attempt ?? null,
-								event.attempt?.timeout_ms ?? null,
+								event.attempt?.attempt ?? event.attemptNo ?? null,
+								event.attempt?.timeout_ms ?? event.timeoutMs ?? null,
 								event.attempt?.elapsed_ms ?? event.elapsedMs ?? null,
 								event.attempt?.outcome ?? event.attemptOutcome ?? null,
 								event.attempt?.http_status ?? event.httpStatus ?? null,

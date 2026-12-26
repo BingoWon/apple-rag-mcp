@@ -2,6 +2,7 @@ import postgres from "postgres";
 import type { Env } from "./types";
 
 const profiles = {
+	monitor: { connect: 5, statement: 5000 },
 	stats: { connect: 5, statement: 10_000 },
 	updates: { connect: 5, statement: 10_000 },
 	seo: { connect: 8, statement: 8_000 },
@@ -12,7 +13,7 @@ const profiles = {
 // collection own their pools, transactions and connection recovery separately.
 export function openReportDatabase(env: Env, role: keyof typeof profiles) {
 	const { connect, statement } = profiles[role];
-	if (env.HYPERDRIVE && role !== "digest") {
+	if (env.HYPERDRIVE && role !== "digest" && role !== "monitor") {
 		return postgres(env.HYPERDRIVE.connectionString, {
 			max: 1,
 			idle_timeout: 10,

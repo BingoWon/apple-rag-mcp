@@ -37,7 +37,7 @@ export const CLIENT_GUIDES: readonly ClientGuideSpec[] = [
 		name: "Cursor",
 		clientHeader: "cursor",
 		summary:
-			"Connect Apple RAG to Cursor in one click via remote Streamable HTTP MCP. Search 376,000+ Apple Developer doc pages and 1,400+ WWDC video transcripts without running any local server.",
+			"Connect Apple RAG to Cursor in one click via remote Streamable HTTP MCP. Search 380,000+ Apple Developer doc pages and 1,400+ WWDC video transcripts without running any local server.",
 		bestFor: "iOS, macOS, and SwiftUI developers using Cursor Composer and Agent mode",
 		transportNote:
 			"Supports both modern stateless MCP 2026-07-28 and legacy initialize handshakes required by Cursor.",
@@ -149,7 +149,7 @@ export const CLIENT_GUIDES: readonly ClientGuideSpec[] = [
 		name: "Windsurf",
 		clientHeader: "cursor",
 		summary:
-			"Give Windsurf Cascade instant access to official Apple developer docs, SwiftUI/UIKit topic trees, and WWDC video transcripts via remote HTTP MCP.",
+			"Give Windsurf Cascade instant access to official Apple developer docs, Apple framework topics, and WWDC video transcripts via remote HTTP MCP.",
 		bestFor: "Developers building iOS and macOS apps with Windsurf Cascade",
 		transportNote:
 			"Remote Streamable HTTP MCP server with stateless 2026-07-28 and legacy compatibility.",
@@ -328,7 +328,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 		description:
 			"Objective technical comparison of Apple RAG (hosted hybrid semantic + keyword search with Jev ranking and WWDC transcripts) vs local apple-docs-mcp.",
 		verdict:
-			"Choose local apple-docs-mcp if you want a simple free local script with zero external service. Choose Apple RAG if you want zero local setup, semantic + symbol hybrid retrieval across 376,000+ indexed Apple docs & 1,400+ WWDC transcripts, version-aware reranking, and documentation checks in batches every five minutes.",
+			"Choose local apple-docs-mcp if you want a simple free local script with zero external service. Choose Apple RAG if you want zero local setup, semantic + symbol hybrid retrieval across 380,000+ indexed Apple docs & 1,400+ WWDC transcripts, version-aware reranking, and documentation checks in batches every five minutes.",
 		rows: [
 			{
 				dimension: "Deployment & Setup",
@@ -349,8 +349,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "Topic Navigation",
-				appleRag:
-					"Dedicated browse tool for SwiftUI & UIKit topic hierarchies + 4-stage resilient fetch",
+				appleRag: "Browse Apple frameworks by topic and read the full source",
 				competitor: "Symbol / search endpoint traversal",
 			},
 			{
@@ -451,7 +450,7 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 			},
 			{
 				dimension: "Topic Hierarchy Exploration",
-				appleRag: "Built-in browse tool for official SwiftUI & UIKit topic trees",
+				appleRag: "Browse Apple’s official topic groups across frameworks",
 				competitor: "Follow links manually page by page",
 			},
 			{
@@ -478,12 +477,12 @@ export const COMPARISON_GUIDES: readonly ComparisonSpec[] = [
 		description:
 			"Why Apple RAG and Apple's official xcrun mcpbridge are designed to work together: cloud Apple Docs & WWDC retrieval paired with local Xcode build/test execution.",
 		verdict:
-			"Apple RAG and Xcode's xcrun mcpbridge are complementary partners, not competitors. Use xcrun mcpbridge to build, test, and preview inside your local Xcode project; pair it with Apple RAG so your agent searches 376,000+ official docs and 1,400+ WWDC transcripts with version-aware reranking before writing code.",
+			"Apple RAG and Xcode's xcrun mcpbridge are complementary partners, not competitors. Use xcrun mcpbridge to build, test, and preview inside your local Xcode project; pair it with Apple RAG so your agent searches 380,000+ official docs and 1,400+ WWDC transcripts with version-aware reranking before writing code.",
 		rows: [
 			{
 				dimension: "Core Responsibility",
 				appleRag:
-					"Cloud knowledge brain: search docs & WWDC, browse SwiftUI/UIKit topics, fetch web/DocC pages",
+					"Search Apple documentation and WWDC, explore framework topics, and read source pages",
 				competitor:
 					"Local IDE executor: read/edit Xcode project, build, run tests, SwiftUI previews",
 			},
@@ -812,7 +811,7 @@ footer a{color:var(--muted);margin:0 8px}
   ${options.bodyHtml}
   <section class="cta-box">
     <h2>Keep Your AI Agent Synced With Official Apple Docs</h2>
-    <p>Connect Cursor, Claude Code, Codex, VS Code, or any shell agent to <strong>376,000+ Apple Developer doc pages</strong> and <strong>1,400+ WWDC video transcripts</strong>. Hybrid search + Jev decision reranking. Start free with <strong>30 anonymous calls/week</strong> (no key), <strong>50 calls/week</strong> with a free account, or unlock <strong>50,000 calls/week for $1/week</strong>.</p>
+    <p>Connect Cursor, Claude Code, Codex, VS Code, or any shell agent to <strong>380,000+ Apple Developer doc pages</strong> and <strong>1,400+ WWDC video transcripts</strong>. Hybrid search + Jev decision reranking. Start free with <strong>30 anonymous calls/week</strong> (no key), <strong>50 calls/week</strong> with a free account, or unlock <strong>50,000 calls/week for $1/week</strong>.</p>
     <div class="cta-row">
       <a class="cta-primary" href="/connect?ref=${encodeURIComponent(options.refTag)}">Connect via MCP or CLI →</a>
       <a class="cta-secondary" href="/register?ref=${encodeURIComponent(options.refTag)}">Create Free Account</a>
@@ -881,7 +880,7 @@ export function renderClientGuidePage(slug: string): Response | null {
   </div>
 
   <div class="grid">
-    <div class="stat"><div class="k">Apple Doc Pages</div><div class="v">376,000+</div></div>
+    <div class="stat"><div class="k">Apple Doc Pages</div><div class="v">380,000+</div></div>
     <div class="stat"><div class="k">WWDC Transcripts</div><div class="v">1,400+</div></div>
     <div class="stat"><div class="k">Tools Exposed</div><div class="v">search · browse · fetch</div></div>
     <div class="stat"><div class="k">New Radar Batch</div><div class="v">Every 5 min</div></div>

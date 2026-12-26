@@ -1,4 +1,14 @@
 import type { WaitUntilContext } from "../services/d1-utils.js";
+import {
+	type DecisionResponse,
+	decisionScores,
+	EMBEDDING_DIMENSIONS,
+	JEV_MODEL,
+	MICROSOFT_DECISION_MODEL,
+	singleVector,
+	validateScores,
+	ZENMUX_JEV_MODEL,
+} from "../services/model-contracts";
 import { DEEPINFRA_CONFIG } from "../services/model-request.js";
 import { readEdgeJson, writeEdgeJson } from "./edge-cache.js";
 import { formatOutageDuration } from "./ops-alert-state.js";
@@ -10,6 +20,7 @@ export type CircuitProviderId =
 	| "embedding:SiliconFlow"
 	| "rerank:typesafe"
 	| "rerank:zenmux"
+	| "rerank:microsoft"
 	| "rerank:deepinfra"
 	| "fetch:firecrawl";
 
@@ -71,6 +82,7 @@ const KNOWN_PROVIDERS = new Set<string>([
 	"embedding:SiliconFlow",
 	"rerank:typesafe",
 	"rerank:zenmux",
+	"rerank:microsoft",
 	"rerank:deepinfra",
 	"fetch:firecrawl",
 ]);
@@ -469,6 +481,7 @@ function providerApiKey(env: Partial<Env>, provider: CircuitProviderId): string 
 		case "rerank:typesafe":
 			return env.TYPESAFE_API_KEY;
 		case "rerank:zenmux":
+		case "rerank:microsoft":
 			return env.ZENMUX_API_KEY;
 		case "fetch:firecrawl":
 			return env.FIRECRAWL_API_KEY;
@@ -487,6 +500,12 @@ async function runSingleProviderProbe(
 	};
 	try {
 		let res: Response;
+		const model =
+			provider === "rerank:typesafe"
+				? JEV_MODEL
+				: provider === "rerank:microsoft"
+					? MICROSOFT_DECISION_MODEL
+					: ZENMUX_JEV_MODEL;
 		switch (provider) {
 			case "embedding:DeepInfra":
 				res = await fetch(`${DEEPINFRA_CONFIG.BASE_URL}/v1/openai/embeddings`, {
@@ -508,52 +527,38 @@ async function runSingleProviderProbe(
 						model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
 						input: "ok",
 						encoding_format: "base64",
-						dimensions: 2560,
+						dimensions: EMBEDDING_DIMENSIONS,
 					}),
 					signal,
 				});
 				break;
 			case "rerank:typesafe":
-				res = await fetch("https://api.typesafe.ai/v1/systemone", {
-					method: "POST",
-					headers: jsonHeaders,
-					body: JSON.stringify({
-						model: "jev-1.16.0",
-						state: {
-							query: "ok",
-							documents: [{ id: "d0", title: "ok", url: "https://apple.com", content: "ok" }],
-						},
-						questions: {
-							d0: {
-								type: "score",
-								instructions: "Score relevance.",
-								criteria: ["0", "1", "2", "3"],
-							},
-						},
-					}),
-					signal,
-				});
-				break;
+			case "rerank:microsoft":
 			case "rerank:zenmux":
-				res = await fetch("https://zenmux.ai/api/v1/systemone", {
-					method: "POST",
-					headers: jsonHeaders,
-					body: JSON.stringify({
-						model: "typesafe/jev-1.16",
-						state: {
-							query: "ok",
-							documents: [{ id: "d0", title: "ok", url: "https://apple.com", content: "ok" }],
-						},
-						questions: {
-							d0: {
-								type: "score",
-								instructions: "Score relevance.",
-								criteria: ["0", "1", "2", "3"],
+				res = await fetch(
+					provider === "rerank:typesafe"
+						? "https://api.typesafe.ai/v1/systemone"
+						: "https://zenmux.ai/api/v1/systemone",
+					{
+						method: "POST",
+						headers: jsonHeaders,
+						body: JSON.stringify({
+							model,
+							state: {
+								query: "ok",
+								documents: [{ id: "d0", title: "ok", url: "https://apple.com", content: "ok" }],
 							},
-						},
-					}),
-					signal,
-				});
+							questions: {
+								d0: {
+									type: "score",
+									instructions: "Score relevance.",
+									criteria: ["0", "1", "2", "3"],
+								},
+							},
+						}),
+						signal,
+					},
+				);
 				break;
 			case "rerank:deepinfra":
 				res = await fetch(
@@ -577,7 +582,13 @@ async function runSingleProviderProbe(
 						data?: { remainingCredits?: number };
 					} | null;
 					const remaining = data?.data?.remainingCredits;
-					if (typeof remaining === "number" && remaining <= 0) {
+					if (typeof remaining !== "number" || !Number.isFinite(remaining))
+						return {
+							status: "inconclusive",
+							httpStatus: res.status,
+							detail: "Missing credit balance",
+						};
+					if (remaining <= 0) {
 						return { status: "fatal", httpStatus: 402, detail: "remainingCredits=0" };
 					}
 					return { status: "ok", httpStatus: res.status };
@@ -587,7 +598,14 @@ async function runSingleProviderProbe(
 		}
 
 		if (res.ok) {
-			await res.body?.cancel();
+			try {
+				if (provider.startsWith("embedding:")) singleVector(await res.json());
+				else if (provider === "rerank:deepinfra")
+					validateScores((await res.json<{ scores?: unknown }>())?.scores, 1);
+				else decisionScores(await res.json<DecisionResponse>(), model, ["d0"]);
+			} catch {
+				return { status: "inconclusive", httpStatus: res.status, detail: "Invalid model response" };
+			}
 			return { status: "ok", httpStatus: res.status };
 		}
 		const body = await res.text().catch(() => "");

@@ -303,16 +303,33 @@ export function ToolLatencyCard({
 								const errRate = row.samples > 0 ? (row.errors / row.samples) * 100 : 0;
 								return (
 									<tr
-										key={`${row.stage}:${row.provider}`}
+										key={`${row.scope}:${row.stage}:${row.provider}`}
 										className="border-b border-border last:border-0"
 									>
 										<th scope="row" className="py-2.5 text-left font-medium text-foreground">
 											{t(MODEL_STAGE_LABELS[row.stage])}
+											<span className="block text-[11px] font-normal text-muted">
+												{t(
+													row.scope === "collector"
+														? "admin.stage_collector"
+														: "admin.stage_search",
+												)}
+											</span>
 										</th>
 										<td className="py-2.5 text-left text-muted">
 											{PROVIDER_LABELS[row.provider] ?? row.provider}
 										</td>
-										<td className="text-muted">{formatCount(row.samples)}</td>
+										<td className="text-muted">
+											{formatCount(row.samples)}
+											{(row.superseded > 0 || row.cancelled > 0) && (
+												<span className="block whitespace-nowrap text-[11px]">
+													{t("admin.attempt_stopped", {
+														race: row.superseded,
+														user: row.cancelled,
+													})}
+												</span>
+											)}
+										</td>
 										<td
 											className={
 												errRate >= 10
@@ -322,9 +339,11 @@ export function ToolLatencyCard({
 														: "text-muted"
 											}
 										>
-											{row.errors > 0
-												? `${errRate.toFixed(1)}% (${formatCount(row.errors)})`
-												: "0%"}
+											{row.samples === 0
+												? "—"
+												: row.errors > 0
+													? `${errRate.toFixed(1)}% (${formatCount(row.errors)})`
+													: "0%"}
 										</td>
 										<td className="font-medium text-foreground">{formatLatency(row.p50_ms)}</td>
 										<td className="font-semibold text-foreground">{formatLatency(row.p95_ms)}</td>

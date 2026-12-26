@@ -13,14 +13,13 @@ const familySQL = `CASE
  WHEN agent='antigravity' THEN 'antigravity'
  WHEN agent='cursor' THEN 'cursor'
  WHEN agent='apple-rag-cli' THEN 'apple_cli'
- WHEN agent IN ('brickbluebot','kitscout-livecheck','mcpyp-incremental','faceabotprobe','teppi-probe','agentvalcon-collector',
- 'agent-collector','agent-index','evyai mcp check','rokmcp-collector','storkmcpdirectory','botco-mcp-check','mcp-ad-measurement') THEN 'probe'
  WHEN agent IN ('curl','python-urllib','python-httpx','python-httpx2','python-requests','python-aiohttp','go-http-client','undici','node','mozilla') THEN 'http'
  ELSE 'unrecognized' END`;
 
 const environment = `CASE
  WHEN family='unrecognized' AND length(agent) BETWEEN 2 AND 28 AND agent GLOB '[a-z]*' AND agent NOT GLOB '*[^a-z-]*'
  AND tail GLOB '[0-9]*' THEN agent
+ WHEN family='probe' AND length(agent) BETWEEN 1 AND 36 AND agent NOT GLOB '*[^a-z0-9 -]*' THEN agent
  WHEN family!=ua_family THEN NULL
  WHEN family IN ('probe','http') THEN CASE WHEN agent='mozilla' THEN 'browser' ELSE agent END
  WHEN family='claude' AND host IN ('claude-vscode','claude-desktop','cli','sdk-cli','t3-code') THEN host
@@ -29,14 +28,14 @@ const environment = `CASE
  ELSE NULL END`;
 const version = `CASE WHEN length(candidate) BETWEEN 1 AND 32
  AND candidate GLOB '[0-9]*' AND candidate NOT GLOB '*[^0-9a-z.+-]*'
- AND family=ua_family AND family NOT IN ('unrecognized','missing') AND agent!='mozilla' THEN candidate END`;
+ AND (family=ua_family OR family='probe') AND family NOT IN ('unrecognized','missing') AND agent!='mozilla' THEN candidate END`;
 
 // Use the same bounded client dimensions in live reports and daily aggregates.
 export function attributedCalls(raw: string) {
 	return `WITH raw AS (${raw}), tokens AS (
  SELECT *,substr(ua,1,instr(ua||'/','/')-1) agent FROM raw
  ), detected AS (SELECT *,${familySQL} ua_family FROM tokens),
- classified AS (SELECT *,coalesce(reported_client,ua_family) family FROM detected), 
+ classified AS (SELECT *,CASE WHEN is_probe THEN 'probe' ELSE coalesce(reported_client,ua_family) END family FROM detected), 
  parts AS (
  SELECT *,CASE WHEN family='opencode' AND ua LIKE 'opencode/latest/%' THEN substr(ua,17)
  ELSE substr(ua,instr(ua,'/')+1) END tail,
@@ -47,6 +46,6 @@ export function attributedCalls(raw: string) {
  substr(host_tail,1,instr(replace(host_tail,')',',')||',',',')-1) host FROM parts),
  attributed AS (
  SELECT tool,channel,outcome,status_code,created_at,user_id,visitor_key,family,
- ${environment} AS environment, CASE WHEN family IN ('probe','http') THEN agent END AS version_label,
+ ${environment} AS environment, CASE WHEN family='http' OR (family='probe' AND length(agent) BETWEEN 1 AND 36 AND agent NOT GLOB '*[^a-z0-9 -]*') THEN agent END AS version_label,
  ${version} AS version FROM parsed)`;
 }

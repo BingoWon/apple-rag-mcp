@@ -9,6 +9,7 @@ import {
 	clientPeriod,
 	clientReport,
 } from "../../../../shared/client-usage.js";
+import { notProbeSql } from "../../../../shared/probe-filter";
 import { TOOL_KINDS } from "../../../../shared/tool-activity.js";
 import { TOOL_CHANNELS, type ToolChannel } from "../../../../shared/tool-channels.js";
 import { attributedCalls } from "../../../services/client-attribution";
@@ -30,7 +31,7 @@ function callSource(period: ClientPeriod, end: string, channel?: ToolChannel) {
 	if (channel) values.push(channel);
 	const union = TOOL_KINDS.map(
 		(tool) => `SELECT '${tool}' tool,channel,created_at,user_id,visitor_key,outcome,status_code,
- lower(trim(coalesce(client_name,''))) ua,client_version,reported_client FROM ${tool}_logs
+ lower(trim(coalesce(client_name,''))) ua,client_version,reported_client, NOT ${notProbeSql(`${tool}_logs`)} AS is_probe FROM ${tool}_logs
  WHERE ${predicate}${channel ? " AND channel=?" : ""}`,
 	).join(" UNION ALL ");
 	const sql = attributedCalls(union);

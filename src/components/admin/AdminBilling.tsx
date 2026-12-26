@@ -37,12 +37,31 @@ export function AdminBilling({
 			{billing?.synced_at && stats && (
 				<p className="text-xs text-muted">
 					{t(
-						Date.parse(stats.generated_at) - Date.parse(billing.synced_at) > 25 * 3_600_000
+						Date.parse(stats.generated_at) - Date.parse(billing.synced_at) > 2 * 3_600_000
 							? "admin.billing_overdue"
 							: "admin.billing_reconciled",
 						{ date: formatAdminDateTime(billing.synced_at) },
 					)}
 				</p>
+			)}
+			{billing && (
+				<div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">
+					<span
+						className={
+							billing.invoice_destination === "enabled" ? "" : "text-amber-700 dark:text-amber-400"
+						}
+					>
+						{t(`admin.invoice_${billing.invoice_destination}`)}
+					</span>
+					{billing.receipt_events > 0 && (
+						<span>
+							{t("admin.receipt_delivery", {
+								n: billing.receipt_matches,
+								total: billing.receipt_events,
+							})}
+						</span>
+					)}
+				</div>
 			)}
 			{!ready && (
 				<p role="status" className="rounded-lg border border-border px-4 py-3 text-sm text-muted">

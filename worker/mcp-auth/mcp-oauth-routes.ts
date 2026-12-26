@@ -101,8 +101,14 @@ mcpOAuthRoutes.get("/authorize", async (c) => {
 mcpOAuthRoutes.post("/token", async (c) => {
 	const service = serviceFromMcpRequest(c.env, c.req.raw);
 	await service.rateLimit(extractClientInfo(c.req.raw).ip, "token", 60);
-	const tokens = await service.exchange(await parseFormOrJson(c.req.raw));
-	recordFunnelEvent(c.env.DB, optionalExecutionCtx(c), "oauth_token_issued", "oauth");
+	const input = await parseFormOrJson(c.req.raw);
+	const tokens = await service.exchange(input);
+	recordFunnelEvent(
+		c.env.DB,
+		optionalExecutionCtx(c),
+		input.grant_type === "refresh_token" ? "oauth_refresh" : "oauth_token_issued",
+		"oauth",
+	);
 	return c.json(tokens);
 });
 

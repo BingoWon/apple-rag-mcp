@@ -106,10 +106,10 @@ export function AdminLayout() {
 	return (
 		<div className="admin-layout min-h-dvh bg-background">
 			<header className="bg-card shadow-sm border-b border-border">
-				<div className="mx-auto flex min-h-12 items-center gap-3 px-4 sm:px-6 lg:px-8">
+				<div className="mx-auto flex min-h-12 flex-col-reverse gap-1 px-4 pt-2 sm:flex-row sm:items-center sm:gap-3 sm:px-6 sm:pt-0 lg:px-8">
 					<nav
 						aria-label={t("admin.title")}
-						className="flex min-w-0 flex-1 gap-4 overflow-x-auto sm:gap-6"
+						className="flex min-w-0 gap-4 overflow-x-auto sm:flex-1 sm:gap-6"
 					>
 						{adminNavItems.map((item) => {
 							const normalizedPathname = pathname.replace(/\/$/, "") || "/";
@@ -134,19 +134,19 @@ export function AdminLayout() {
 							);
 						})}
 					</nav>
-					<div className="flex shrink-0 items-center gap-2">
+					<div className="flex shrink-0 items-center justify-end gap-2">
 						<LanguageSwitcher />
 						<ThemeToggle />
 						<Button asChild variant="outline" size="sm" className="h-8 gap-1.5 px-2.5 text-xs">
 							<Link to="/">
 								<IconHome aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-								<span>{t("admin.back_home")}</span>
+								<span className="sr-only md:not-sr-only">{t("admin.back_home")}</span>
 							</Link>
 						</Button>
 						<Button asChild variant="outline" size="sm" className="h-8 gap-1.5 px-2.5 text-xs">
 							<Link to="/overview">
 								<IconLayoutDashboard aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-								<span>{t("admin.back_dashboard")}</span>
+								<span className="sr-only md:not-sr-only">{t("admin.back_dashboard")}</span>
 							</Link>
 						</Button>
 						<Button

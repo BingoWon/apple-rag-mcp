@@ -28,7 +28,7 @@
 
 <br>
 
-| `376,000+` | `1,400+` | `395,000+` | `每 5 分钟` |
+| `380,000+` | `1,400+` | `400,000+` | `每 5 分钟` |
 | :---: | :---: | :---: | :---: |
 | **Apple 官方文档页** | **WWDC 视频文字稿** | **已索引向量分块** | **[文档分批巡检间隔](https://apple-rag.com/updates)** |
 
@@ -119,7 +119,7 @@ MCP 与 CLI 提供完全一致的精简工具集，帮助智能体按需获取�
 | 工具 | 适用场景 | 调用示例 |
 | --- | --- | --- |
 | `search` | 结合关键词与语义混合检索 Apple 官方文档与 WWDC 字幕（支持英文查询） | `apple-rag search "StoreKit Transaction currentEntitlements" --limit 4` |
-| `browse` | 按 Apple 官方主题分组逐层浏览 SwiftUI 与 UIKit 目录，无需猜测链接 | `apple-rag browse "https://developer.apple.com/documentation/swiftui/view" --depth 1` |
+| `browse` | 按 Apple 官方主题分组逐层浏览已收录的 Apple 框架目录，无需猜测链接 | `apple-rag browse "https://developer.apple.com/documentation/swiftui/view" --depth 1` |
 | `fetch` | 读取指定官方文档或公开网页原文，返回规范来源与读取方式标记 | `apple-rag fetch "https://developer.apple.com/documentation/swiftui"` |
 
 ```text

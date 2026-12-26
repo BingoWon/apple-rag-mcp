@@ -15,14 +15,16 @@ import type {
 	ModelCostCategory,
 	ModelCostCurrency,
 } from "../../../../shared/admin-stats.js";
+import { billingDestination, collectionHealth } from "../../../../shared/operations";
 import { notProbeSql, type ToolLogTable } from "../../../../shared/probe-filter.js";
 import { TOOL_KINDS, type ToolKind } from "../../../../shared/tool-activity.js";
 import { TOOL_CHANNELS, type ToolChannel } from "../../../../shared/tool-channels.js";
 import { emptyOutcomes, TOOL_OUTCOMES } from "../../../../shared/tool-outcomes.js";
-import { MICROSOFT_DECISION_MODEL } from "../../../services/model-usage.js";
+import { MICROSOFT_DECISION_MODEL } from "../../../services/model-contracts.js";
 import { logger } from "../../utils/logger";
 import { createOpenAPIApp } from "../../utils/openapi";
 import { resolveSubscriptionState } from "../../utils/subscription";
+import { activitySource, engagement, funnelCounters, modelFilter } from "./insights";
 
 const app = createOpenAPIApp();
 const HOUR = 3_600_000;
@@ -139,6 +141,9 @@ const latencySeriesSchema = z.object({
 });
 const modelStageLatencySchema = z.object({
 	stage: modelCostCategory,
+	scope: z.enum(["search", "collector"]),
+	superseded: z.number(),
+	cancelled: z.number(),
 	provider: z.string(),
 	samples: z.number(),
 	errors: z.number(),
@@ -148,6 +153,7 @@ const modelStageLatencySchema = z.object({
 	max_ms: z.number().nullable(),
 });
 const healthSchema = z.object({
+	collection: collectionHealth.nullable(),
 	circuits: z.array(
 		z.object({
 			provider: z.string(),
@@ -170,6 +176,12 @@ const healthSchema = z.object({
 	),
 });
 const searchQualitySchema = z.object({
+	search_samples: z.number(),
+	semantic_lost: z.number(),
+	read_followups: z.number(),
+	indexed_reads: z.number(),
+	official_reads: z.number(),
+	extracted_reads: z.number(),
 	total_searches: z.number(),
 	cache_hits: z.number(),
 	fetch_total: z.number(),
@@ -188,6 +200,9 @@ const searchQualitySchema = z.object({
 	}),
 });
 const funnelSchema = z.object({
+	partial: z.boolean(),
+	precise_from: z.string().nullable(),
+	activated: z.number(),
 	events: z.record(z.string(), z.number()),
 	oauth_clients: z.number(),
 	oauth_sessions: z.number(),
@@ -233,6 +248,9 @@ const statsRoute = createRoute({
 							funnel: funnelSchema,
 							billing: z.object({
 								history_complete: z.boolean(),
+								invoice_destination: billingDestination,
+								receipt_events: z.number(),
+								receipt_matches: z.number(),
 								synced_at: z.string().nullable(),
 								new_subscribers: metricSchema,
 								renewing_subscribers: metricSchema,
@@ -310,7 +328,7 @@ app.openapi(statsRoute, async (c) => {
 			const source =
 				isRequest && range.bucket === "day"
 					? `(SELECT created_at,channel,outcome,1 calls FROM ${table}${probeFilter}
-					UNION ALL SELECT day,channel,outcome,calls FROM usage_daily WHERE tool='${table.split("_")[0]}')`
+					UNION ALL SELECT day,channel,outcome,calls FROM usage_daily WHERE tool='${table.split("_")[0]}' ${query.exclude_probes ? "AND family!='probe'" : ""})`
 					: isRequest && query.exclude_probes
 						? `(SELECT created_at,channel,outcome FROM ${table}${probeFilter})`
 						: table;
@@ -331,9 +349,10 @@ app.openapi(statsRoute, async (c) => {
 				 GROUP BY bucket${isRequest ? ", channel" : ""} ORDER BY bucket`,
 			).bind(start.slice(0, 10), new Date(range.end + DAY).toISOString().slice(0, 10), start, end);
 		});
+		const activity = activitySource(query.exclude_probes);
 		const newAnonymousQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM usage_activity WHERE user_id LIKE 'anon\\_%' ESCAPE '\\'
+				SELECT user_id, created_at FROM ${activity} WHERE user_id LIKE 'anon\\_%' ESCAPE '\\'
 			), first_seen AS (
 				SELECT user_id, MIN(julianday(created_at)) AS first_seen FROM all_logs GROUP BY user_id
 			)
@@ -348,7 +367,7 @@ app.openapi(statsRoute, async (c) => {
 		).bind(start, end);
 		const activeUsersQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM usage_activity
+				SELECT user_id, created_at FROM ${activity}
 				WHERE created_at >= ? AND created_at < ?
 				  AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
 			)
@@ -359,7 +378,7 @@ app.openapi(statsRoute, async (c) => {
 		).bind(start.slice(0, 10), new Date(range.end + DAY).toISOString().slice(0, 10), start, end);
 		const activeTotalQuery = c.env.DB.prepare(
 			`WITH all_logs AS (
-				SELECT user_id, created_at FROM usage_activity
+				SELECT user_id, created_at FROM ${activity}
 				WHERE created_at >= ? AND created_at < ?
 				  AND julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)
 			)
@@ -522,11 +541,12 @@ app.openapi(statsRoute, async (c) => {
 				subscriptions[effectivePlan]++;
 			}
 		}
+		const filterModels = modelFilter(query);
 		const modelCostQuery = c.env.DB.prepare(
 			`SELECT strftime('${format}', created_at, '+8 hours') AS bucket,
 			        CASE WHEN model = ? THEN 'microsoft_decision' ELSE category END AS cost_category, currency, COUNT(*) AS attempts, COUNT(cost_nanos) AS priced_attempts,
 			        SUM(cost_nanos) AS cost_nanos
-			 FROM model_usage_events WHERE created_at >= ? AND created_at < ?
+			 FROM model_usage_events WHERE created_at >= ? AND created_at < ? ${filterModels}
 			 ${query.channel ? "AND channel = ?" : ""}
 			 GROUP BY bucket, cost_category, currency`,
 		).bind(MICROSOFT_DECISION_MODEL, start, end, ...(query.channel ? [query.channel] : []));
@@ -583,41 +603,23 @@ app.openapi(statsRoute, async (c) => {
 		});
 		const modelLatencyQuery = c.env.DB.prepare(
 			`WITH samples AS (
-				SELECT
-					CASE WHEN model = ? THEN 'microsoft_decision' ELSE category END AS stage,
-					COALESCE(
-						provider,
-						CASE
-							WHEN model = ? THEN 'microsoft'
-							WHEN category = 'jev' THEN 'typesafe'
-							WHEN category = 'reranking' THEN 'deepinfra'
-							ELSE 'unknown'
-						END
-					) AS provider,
-					elapsed_ms AS ms,
-					attempt_outcome
-				FROM model_usage_events
-				WHERE created_at >= ? AND created_at < ?
-				  AND elapsed_ms IS NOT NULL
-				  AND elapsed_ms > 0
-				  ${query.channel ? "AND channel = ?" : ""}
-			),
-			ranked AS (
-				SELECT stage, provider, ms, attempt_outcome,
-					ROW_NUMBER() OVER (PARTITION BY stage, provider ORDER BY ms) AS rn,
-					COUNT(*) OVER (PARTITION BY stage, provider) AS cnt
-				FROM samples
-			)
-			SELECT stage, provider,
-				MAX(cnt) AS samples,
-				SUM(CASE WHEN attempt_outcome IS NOT NULL AND attempt_outcome <> 'success' THEN 1 ELSE 0 END) AS errors,
-				ROUND(AVG(ms)) AS avg_ms,
-				MAX(ms) AS max_ms,
-				MAX(CASE WHEN rn = CAST((cnt + 1) / 2 AS INTEGER) THEN ms END) AS p50_ms,
-				MAX(CASE WHEN rn = MIN(cnt, MAX(1, CAST((cnt * 95 + 99) / 100 AS INTEGER))) THEN ms END) AS p95_ms
-			FROM ranked
-			GROUP BY stage, provider
-			ORDER BY stage, samples DESC`,
+  SELECT CASE WHEN model=? THEN 'microsoft_decision' ELSE category END stage,
+   coalesce(provider,CASE WHEN model=? THEN 'microsoft' WHEN category='jev' THEN 'typesafe' WHEN category='reranking' THEN 'deepinfra' ELSE 'unknown' END) provider,
+   CASE WHEN channel IS NULL THEN 'collector' ELSE 'search' END scope,elapsed_ms ms,attempt_outcome,
+   CASE WHEN attempt_outcome IN ('superseded','cancelled') THEN 0 ELSE 1 END completed
+  FROM model_usage_events WHERE created_at>=? AND created_at<? AND elapsed_ms>=0
+  ${filterModels} ${query.channel ? "AND channel=?" : ""}
+ ), ranked AS (
+ SELECT *,ROW_NUMBER() OVER(PARTITION BY stage,provider,scope ORDER BY completed DESC,ms) rn,
+  sum(completed) OVER(PARTITION BY stage,provider,scope) cnt FROM samples)
+ SELECT stage,provider,scope,max(cnt) samples,
+ count(*) FILTER(WHERE attempt_outcome='superseded') superseded,
+ count(*) FILTER(WHERE attempt_outcome='cancelled') cancelled,
+ count(*) FILTER(WHERE completed=1 AND attempt_outcome<>'success') errors,
+ round(avg(ms) FILTER(WHERE completed=1)) avg_ms,max(ms) FILTER(WHERE completed=1) max_ms,
+ max(ms) FILTER(WHERE completed=1 AND rn=(cnt+1)/2) p50_ms,
+ max(ms) FILTER(WHERE completed=1 AND rn=(cnt*95+99)/100) p95_ms
+ FROM ranked GROUP BY stage,provider,scope ORDER BY scope DESC,stage,samples DESC`,
 		).bind(
 			MICROSOFT_DECISION_MODEL,
 			MICROSOFT_DECISION_MODEL,
@@ -630,11 +632,6 @@ app.openapi(statsRoute, async (c) => {
 		const browseProbeClause = query.exclude_probes ? `AND ${notProbeSql("browse_logs")}` : "";
 		const channelClause = query.channel ? "AND channel = ?" : "";
 		const channelBind = query.channel ? [query.channel] : [];
-		const sgtStartDay = new Date(range.start + OFFSET).toISOString().slice(0, 10);
-		const sgtEndDay = new Date(Math.max(range.start, range.end - 1) + OFFSET)
-			.toISOString()
-			.slice(0, 10);
-
 		const [
 			receipts,
 			billingPeople,
@@ -649,6 +646,9 @@ app.openapi(statsRoute, async (c) => {
 			browseCacheRows,
 			funnelEventRows,
 			connectionCounts,
+			engagementRows,
+			monitorRows,
+			receiptEvents,
 			...latencyResults
 		] = await c.env.DB.batch<Record<string, unknown>>([
 			c.env.DB.prepare(
@@ -669,25 +669,26 @@ app.openapi(statsRoute, async (c) => {
 			),
 			c.env.DB.prepare(
 				`SELECT
-					COUNT(*) AS total_searches,
-					SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits,
-					SUM(CASE WHEN top1_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_searches,
-					ROUND(AVG(top1_score), 3) AS avg_top1_score,
-					SUM(CASE WHEN top1_score IS NOT NULL AND top1_score < 1.5 THEN 1 ELSE 0 END) AS low_score_searches,
+					COUNT(*) AS total_searches, count(timing_ms) AS search_samples,count(*) FILTER(WHERE instr(error_code,'SEMANTIC_UNAVAILABLE')>0) AS semantic_lost,
+					SUM(CASE WHEN cache_hit = 1 AND timing_ms IS NOT NULL THEN 1 ELSE 0 END) AS cache_hits,
+					SUM(CASE WHEN decision_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_searches,
+					ROUND(AVG(decision_score), 3) AS avg_top1_score,
+					SUM(CASE WHEN decision_score IS NOT NULL AND decision_score < 1.5 THEN 1 ELSE 0 END) AS low_score_searches,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.quota') AS REAL) END)) AS quota_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(COALESCE(json_extract(timing_ms, '$.kw'), json_extract(timing_ms, '$.db')) AS REAL) END)) AS db_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.embed') AS REAL) END)) AS embed_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.vec') AS REAL) END)) AS vec_ms,
 					ROUND(AVG(CASE WHEN timing_ms IS NOT NULL THEN CAST(json_extract(timing_ms, '$.rerank') AS REAL) END)) AS rerank_ms
-				FROM search_logs
-				WHERE created_at >= ? AND created_at < ?
+				FROM (SELECT *,CASE WHEN coalesce(error_code,'') NOT LIKE '%RERANKER_FALLBACK%' AND coalesce(error_code,'') NOT LIKE '%RERANKING_UNAVAILABLE%' THEN top1_score END AS decision_score FROM search_logs)
+ WHERE created_at >= ? AND created_at < ?
 				  AND outcome IN ('success', 'degraded')
 				  ${searchProbeClause}
 				  ${channelClause}`,
 			).bind(start, end, ...channelBind),
 			c.env.DB.prepare(
-				`SELECT COUNT(*) AS total, SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits
-				FROM fetch_logs
+				`SELECT COUNT(*) AS total, count(*) FILTER(WHERE cache_hit=1) AS cache_hits,
+ count(*) FILTER(WHERE provider='index') indexed_reads,count(*) FILTER(WHERE provider IN ('apple_http','apple_json')) official_reads,count(*) FILTER(WHERE provider='firecrawl') extracted_reads
+ FROM fetch_logs
 				WHERE created_at >= ? AND created_at < ?
 				  AND outcome IN ('success', 'degraded')
 				  ${fetchProbeClause}
@@ -695,21 +696,24 @@ app.openapi(statsRoute, async (c) => {
 			).bind(start, end, ...channelBind),
 			c.env.DB.prepare(
 				`SELECT COUNT(*) AS total, SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits
-				FROM browse_logs
-				WHERE created_at >= ? AND created_at < ?
+				FROM browse_logs WHERE timing_ms IS NOT NULL AND created_at >= ? AND created_at < ?
 				  AND outcome IN ('success', 'degraded')
 				  ${browseProbeClause}
 				  ${channelClause}`,
 			).bind(start, end, ...channelBind),
-			c.env.DB.prepare(
-				"SELECT event, SUM(count) AS total FROM funnel_daily WHERE day >= ? AND day <= ? GROUP BY event",
-			).bind(sgtStartDay, sgtEndDay),
+			funnelCounters(c.env.DB, query, range.start, range.end),
 			c.env.DB.prepare(
 				`SELECT
 					(SELECT COUNT(*) FROM mcp_oauth_clients) AS oauth_clients,
 					(SELECT COUNT(*) FROM mcp_oauth_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS oauth_sessions,
-					(SELECT COUNT(*) FROM cli_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS cli_sessions`,
+					(SELECT COUNT(*) FROM cli_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS cli_sessions,
+ (SELECT MIN(starts_at) FROM funnel_buckets WHERE minutes=1) AS precise_from`,
 			).bind(now, now),
+			engagement(c.env.DB, query, start, end),
+			c.env.DB.prepare("SELECT service,payload,checked_at FROM service_health"),
+			c.env.DB.prepare(`SELECT count(*) n,count(*) FILTER(WHERE EXISTS(
+ SELECT 1 FROM stripe_events e WHERE e.event_type='invoice.paid' AND e.object_id=r.invoice_id)) matched
+ FROM subscription_receipts r WHERE r.paid_at>=? AND r.paid_at<?`).bind(start, end),
 			...latencyQueries,
 		]);
 		const timelineDates = metrics.searches.points.map(({ date }) => date);
@@ -726,7 +730,18 @@ app.openapi(statsRoute, async (c) => {
 			pointBucket,
 			Number(c.env.MODEL_COST_CNY_PER_USD),
 		);
+		const monitor = (key: string) => {
+			const row = monitorRows.results.find((r) => r.service === key);
+			return row && now - Number(row.checked_at) < 26 * HOUR
+				? JSON.parse(String(row.payload))
+				: null;
+		};
 		const billing: AdminDashboardStats["billing"] = {
+			invoice_destination: billingDestination
+				.catch("unverified")
+				.parse(monitor("invoice_destination")),
+			receipt_events: Number(receiptEvents.results[0]?.n ?? 0),
+			receipt_matches: Number(receiptEvents.results[0]?.matched ?? 0),
 			history_complete: billingSync.results.length > 0,
 			synced_at: billingSync.results[0]?.completed_at
 				? String(billingSync.results[0].completed_at)
@@ -769,6 +784,9 @@ app.openapi(statsRoute, async (c) => {
 			)
 			.map((row) => ({
 				stage: row.stage as ModelCostCategory,
+				scope: row.scope === "collector" ? "collector" : "search",
+				superseded: Number(row.superseded) || 0,
+				cancelled: Number(row.cancelled) || 0,
 				provider: String(row.provider ?? "unknown"),
 				samples: Number(row.samples) || 0,
 				errors: Number(row.errors) || 0,
@@ -817,13 +835,24 @@ app.openapi(statsRoute, async (c) => {
 				});
 			}
 		}
-		const health: AdminSystemHealth = { circuits, ops_alerts: opsAlerts };
+		const health: AdminSystemHealth = {
+			circuits,
+			ops_alerts: opsAlerts,
+			collection: collectionHealth.nullable().catch(null).parse(monitor("collection")),
+		};
 
 		const sqRow = searchQualityRows?.results?.[0] ?? {};
 		const fcRow = fetchCacheRows?.results?.[0] ?? {};
 		const bcRow = browseCacheRows?.results?.[0] ?? {};
 		const avgTop1Raw = sqRow.avg_top1_score;
+		const engagementRow = engagementRows.results[0];
 		const searchQuality: AdminSearchQuality = {
+			search_samples: Number(sqRow.search_samples) || 0,
+			semantic_lost: Number(sqRow.semantic_lost) || 0,
+			read_followups: Number(engagementRow?.followups) || 0,
+			indexed_reads: Number(fcRow.indexed_reads) || 0,
+			official_reads: Number(fcRow.official_reads) || 0,
+			extracted_reads: Number(fcRow.extracted_reads) || 0,
 			total_searches: Number(sqRow.total_searches) || 0,
 			cache_hits: Number(sqRow.cache_hits) || 0,
 			fetch_total: Number(fcRow.total) || 0,
@@ -848,10 +877,16 @@ app.openapi(statsRoute, async (c) => {
 		const funnelEvents: Record<string, number> = {};
 		for (const row of funnelEventRows?.results ?? []) {
 			const name = String(row.event ?? "");
-			if (name) funnelEvents[name] = Number(row.total) || 0;
+			if (name && row.total != null) funnelEvents[name] = Number(row.total) || 0;
 		}
 		const connRow = connectionCounts?.results?.[0] ?? {};
+		funnelEvents.rate_limit_hit = Number(engagementRow?.limited) || 0;
 		const funnel: AdminFunnelSummary = {
+			activated: Number(engagementRow?.activated) || 0,
+			partial: funnelEventRows.results.some((r) => Number(r.partial) > 0),
+			precise_from: connRow.precise_from
+				? new Date(Number(connRow.precise_from)).toISOString()
+				: null,
 			events: funnelEvents,
 			oauth_clients: Number(connRow.oauth_clients) || 0,
 			oauth_sessions: Number(connRow.oauth_sessions) || 0,

@@ -9,6 +9,7 @@ keep_vars = true
 
 [vars]
 BATCH_SIZE = "30"
+EMBEDDING_PRIMARY = "DeepInfra"
 FORCE_UPDATE_ALL = "false"
 MODEL_COST_CNY_PER_USD = "6.7152"
 
@@ -40,4 +41,4 @@ head_sampling_rate = 1
 redact_query_string = true
 
 [triggers]
-crons = ["*/5 * * * *", "7 * * * *"]
+crons = ["*/5 * * * *", "7 * * * *", "3-58/5 * * * *"]

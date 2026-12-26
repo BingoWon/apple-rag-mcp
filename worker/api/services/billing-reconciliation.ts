@@ -15,7 +15,7 @@ export async function reconcileBilling(
 		.first<{ completed_at: string }>();
 	const until = Math.floor(scheduledTime / 1000);
 	const previous = last ? Date.parse(last.completed_at) / 1000 : 0;
-	if (previous >= Math.floor(until / 86400) * 86400) return;
+	if (previous >= Math.floor(until / 3600) * 3600) return;
 	if (!/^(sk|rk)_live_/.test(env.STRIPE_SECRET_KEY ?? ""))
 		throw Error("Live Stripe billing is not configured");
 	const stripe = createStripeClient(env.STRIPE_SECRET_KEY);

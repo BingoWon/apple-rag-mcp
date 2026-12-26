@@ -1,3 +1,4 @@
+import type { EmbeddingConfig } from "../services/embedding";
 import type { ModelUsageRecorder } from "../services/model-usage.js";
 import { AppleAPIClient } from "./AppleAPIClient.js";
 import { chunkText } from "./Chunker.js";
@@ -5,7 +6,7 @@ import { ContentProcessor } from "./ContentProcessor.js";
 import { createRemovedDocChange, detectDocumentChange, parseRawJson } from "./change-detector.js";
 import { classifyFailure, type Observation } from "./collection-batch";
 import { docLayout } from "./doc-layout";
-import { type CollectorEmbeddingCredentials, createEmbeddings } from "./EmbeddingProvider.js";
+import { createEmbeddings } from "./EmbeddingProvider.js";
 import type { SubtitleProgress } from "./hls-subtitles";
 import type { PostgreSQLManager } from "./PostgreSQLManager.js";
 import type { BatchConfig, BatchResult, DatabaseRecord, DocumentContent } from "./types/index.js";
@@ -24,7 +25,7 @@ class AppleDocCollector {
 	private readonly contentProcessor = new ContentProcessor();
 	constructor(
 		private readonly dbManager: PostgreSQLManager,
-		private readonly apiKey: CollectorEmbeddingCredentials,
+		private readonly embeddingConfig: EmbeddingConfig,
 		private readonly config: BatchConfig,
 		private readonly recordUsage?: ModelUsageRecorder,
 	) {}
@@ -121,7 +122,8 @@ class AppleDocCollector {
 		const parsed = await this.contentProcessor.processDocuments(docs.filter((r) => r.data));
 		const results = new Map<string, BatchResult<DocumentContent>>();
 		for (const r of docs)
-			if (!r.data && !r.notModified && !r.redirectTo)
+			if (r.html) results.set(r.url, { url: r.url, data: { ...r.html, extractedUrls: [] } });
+			else if (!r.data && !r.notModified && !r.redirectTo)
 				results.set(r.url, { url: r.url, data: null, error: r.error || "Missing response" });
 		for (const r of parsed) results.set(r.url, r);
 		const pending = new Map<string, SubtitleProgress>();
@@ -225,7 +227,7 @@ class AppleDocCollector {
 			toIndex.flatMap((p) =>
 				p.chunks.map((c) => (c.title ? c.title + "\n\n" + c.content : c.content)),
 			),
-			this.apiKey,
+			this.embeddingConfig,
 			this.recordUsage,
 		);
 		let position = 0;

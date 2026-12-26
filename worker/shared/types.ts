@@ -46,6 +46,7 @@ export interface Env {
 	// DeepInfra (shared by MCP + Collector)
 	DEEPINFRA_API_KEY: string;
 	SILICONFLOW_API_KEY?: string;
+	EMBEDDING_PRIMARY?: "DeepInfra" | "SiliconFlow";
 	TYPESAFE_API_KEY?: string;
 	ZENMUX_API_KEY?: string;
 	MODEL_COST_CNY_PER_USD?: string;

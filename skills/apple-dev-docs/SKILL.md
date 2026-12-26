@@ -1,6 +1,6 @@
 ---
 name: apple-dev-docs
-description: Use when exploring SwiftUI or UIKit topics, verifying Apple API behavior and availability, or checking WWDC claims through Apple RAG via MCP or CLI.
+description: Use when exploring Apple frameworks by topic, verifying Apple API behavior and availability, or checking WWDC claims through Apple RAG via MCP or CLI.
 license: MIT
 compatibility: Requires Apple RAG remote MCP tools, or apple-rag-cli with Node.js 22.20+. Anonymous trial, signed-in free and Pro access share service quotas.
 metadata:
@@ -55,7 +55,7 @@ must be revoked in settings. MCP credentials and sessions are unaffected.
 ## Choose a tool for the task
 
 - **Search** for a specific API or WWDC question using a precise English query. Include the framework and platform or version when relevant. Start with 2–4 results. CLI JSON reports `results[].complete`, `total_chunks`, and zero-based `chunk_indices`. Cite a passage directly when it answers the question.
-- **Browse** to find which APIs or topics a framework contains. Start at a SwiftUI or UIKit documentation URL, or omit the URL for the catalog root. If the listing answers the question, cite the catalog page.
+- **Browse** to find which APIs or topics a framework contains. Start at an indexed Apple documentation URL, such as Foundation, MetalKit, SwiftUI, or UIKit, or omit the URL for the catalog root. If the listing answers the question, cite the catalog page.
 - **Fetch** a known URL directly when the task calls for the source text. Also use it when a passage or catalog entry needs more context. For long pages, the CLI can save the result with `--output new-file.md`.
 
 Answer in the user's language and cite the relevant URLs. Distinguish Apple documentation, WWDC transcripts, and third-party references.

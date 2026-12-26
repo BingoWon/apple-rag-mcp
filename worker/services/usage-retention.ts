@@ -1,3 +1,4 @@
+import { notProbeSql } from "../../shared/probe-filter";
 import { TOOL_KINDS, type ToolKind } from "../../shared/tool-activity";
 import type { Env } from "../shared/types";
 import { attributedCalls } from "./client-attribution";
@@ -66,7 +67,7 @@ async function rollUp(db: D1Database, tool: ToolKind, cutoff: string) {
  ORDER BY julianday(created_at),id LIMIT ${BATCH_SIZE}`;
 	const sql =
 		attributedCalls(`SELECT '${tool}' tool,channel,user_id,visitor_key,outcome,status_code,created_at,
- lower(trim(coalesce(client_name,''))) ua,client_version,reported_client FROM ${table} WHERE id IN (${targets})`);
+ lower(trim(coalesce(client_name,''))) ua,client_version,reported_client, NOT ${notProbeSql(`${tool}_logs`)} AS is_probe FROM ${table} WHERE id IN (${targets})`);
 	// UTC instant at the start of the Singapore calendar day.
 	const day = "strftime('%Y-%m-%dT%H:%M:%fZ',created_at,'+8 hours','start of day','-8 hours')";
 	// D1 runs the batch as one transaction. All three statements select the
@@ -84,7 +85,7 @@ async function rollUp(db: D1Database, tool: ToolKind, cutoff: string) {
 		db
 			.prepare(`${sql} INSERT OR IGNORE INTO usage_visitors
 		SELECT DISTINCT ${day},visitor_key,CASE WHEN user_id GLOB 'anon_*' THEN '' ELSE channel END,
-		 CASE WHEN user_id GLOB 'anon_*' THEN '' ELSE family END FROM attributed
+		 CASE WHEN user_id GLOB 'anon_*' AND family!='probe' THEN '' ELSE family END FROM attributed
 		WHERE user_id GLOB 'anon_*' OR EXISTS(SELECT 1 FROM users WHERE users.id=attributed.user_id)`)
 			.bind(cutoff),
 		db.prepare(`DELETE FROM ${table} WHERE id IN (${targets})`).bind(cutoff),

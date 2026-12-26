@@ -375,7 +375,7 @@ export function AdminStatsCards({
 				<ToolActivityCard stats={stats} loading={loading} detailQuery={detailQuery} />
 				<ToolLatencyCard stats={stats} loading={loading} detailQuery={detailQuery} />
 			</section>
-			<AdminInsightsSection stats={stats} loading={loading} />
+			<AdminInsightsSection channel={query.channel} stats={stats} loading={loading} />
 			<AdminModelCosts stats={stats} channel={query.channel} loading={loading} />
 			<AdminBilling stats={stats} loading={loading} />
 			<section>

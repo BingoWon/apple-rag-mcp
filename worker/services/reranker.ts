@@ -10,17 +10,21 @@ import {
 } from "../shared/provider-circuit.js";
 import type { Env } from "../shared/types.js";
 import {
+	type DecisionResponse,
+	decisionScores,
+	JEV_MODEL,
+	MICROSOFT_DECISION_MODEL,
+	validateScores,
+	ZENMUX_JEV_MODEL,
+} from "./model-contracts";
+import {
 	DEEPINFRA_CONFIG,
 	ModelRequestError,
 	modelResponseIds,
 	modelTimeout,
 	postModelJson,
 } from "./model-request.js";
-import {
-	MICROSOFT_DECISION_MODEL,
-	type ModelUsageRecorder,
-	pricedModelUsage,
-} from "./model-usage.js";
+import { type ModelUsageRecorder, pricedModelUsage } from "./model-usage.js";
 
 export interface RerankDocument {
 	content: string;
@@ -39,12 +43,6 @@ interface RerankerResponse {
 	scores: number[];
 	input_tokens?: number;
 	inference_status?: { cost?: number; tokens_input?: number };
-}
-
-interface DecisionResponse {
-	model?: string;
-	answers?: Record<string, { type?: string; score?: number }>;
-	usage?: { input_tokens?: number };
 }
 
 export interface RankedDocument {
@@ -70,10 +68,10 @@ const JEV_PROVIDERS = [
 	{
 		name: "typesafe",
 		key: "TYPESAFE_API_KEY",
-		model: "jev-1.16.0",
+		model: JEV_MODEL,
 		endpoint: "https://api.typesafe.ai/v1/systemone",
 	},
-	{ ...ZENMUX, model: "typesafe/jev-1.16" },
+	{ ...ZENMUX, model: ZENMUX_JEV_MODEL },
 ] as const;
 type DecisionProvider = (typeof JEV_PROVIDERS | typeof MICROSOFT_ROUTE)[number];
 class JevRegionDenied extends ModelRequestError {}
@@ -158,7 +156,11 @@ export class RerankerService {
 			const key = this.env[provider.key];
 			if (!regionDirect && provider.name === "zenmux" && !key) continue;
 			const circuitId: CircuitProviderId =
-				provider.name === "typesafe" ? "rerank:typesafe" : "rerank:zenmux";
+				provider.name === "typesafe"
+					? "rerank:typesafe"
+					: provider.model === MICROSOFT_DECISION_MODEL
+						? "rerank:microsoft"
+						: "rerank:zenmux";
 			if (
 				key &&
 				(await isProviderCircuitOpen(openCircuits, circuitId, key, this.env.DB, this.ctx))
@@ -358,12 +360,6 @@ export class RerankerService {
 		let data: DecisionResponse | null = null;
 		let httpStatus: number | undefined;
 		let attemptOutcome = "success";
-		const matchesExpectedModel = (returned: unknown): returned is string => {
-			if (typeof returned !== "string" || !returned.trim()) return false;
-			if (provider.name === "typesafe") return returned.startsWith("jev-");
-			if (provider.model === MICROSOFT_DECISION_MODEL) return returned === provider.model;
-			return returned === provider.model || returned.startsWith(`${provider.model}.`);
-		};
 		try {
 			const response = await fetch(provider.endpoint, {
 				method: "POST",
@@ -390,24 +386,19 @@ export class RerankerService {
 				throw new ModelRequestError(`HTTP ${response.status}: ${reason}`, false, response.status);
 			}
 			data = (await response.json()) as DecisionResponse | null;
+			return decisionScores(data, provider.model, Object.keys(payload.questions));
 		} catch (error) {
 			if (attemptOutcome === "success") {
 				attemptOutcome = signal?.aborted
 					? "cancelled"
 					: error instanceof DOMException && error.name === "TimeoutError"
 						? "timeout"
-						: error instanceof SyntaxError
+						: error instanceof SyntaxError || error instanceof ModelRequestError
 							? "invalid_response"
 							: "network_error";
 			}
 			throw error;
 		} finally {
-			const recordedModel =
-				provider.model === MICROSOFT_DECISION_MODEL
-					? provider.model
-					: matchesExpectedModel(data?.model)
-						? data.model
-						: provider.model;
 			this.recordUsage?.({
 				...pricedModelUsage(
 					provider.model === MICROSOFT_DECISION_MODEL ? "reranking" : "jev",
@@ -415,29 +406,13 @@ export class RerankerService {
 					"USD",
 					42,
 				),
-				model: recordedModel,
+				model: attemptOutcome === "success" ? data?.model : provider.model,
 				provider: provider.name,
 				elapsedMs: Date.now() - startedAt,
 				attemptOutcome,
 				httpStatus: attemptOutcome === "http_error" ? httpStatus : undefined,
 			});
 		}
-		if (!matchesExpectedModel(data?.model)) {
-			throw new Error("Unexpected decision model in response");
-		}
-		const scores = Object.keys(payload.questions).map((id) => {
-			const answer = data.answers?.[id];
-			if (
-				answer?.type !== "score" ||
-				!Number.isFinite(answer.score) ||
-				answer.score! < 0 ||
-				answer.score! > 3
-			) {
-				throw new Error(`Missing or invalid decision score for ${id}`);
-			}
-			return answer.score!;
-		});
-		return { scores, model: data.model };
 	}
 
 	private async qwenScores(
@@ -460,11 +435,14 @@ export class RerankerService {
 				modelTimeout(DEEPINFRA_CONFIG.TIMEOUT_MS, signal),
 				onResponse,
 			);
+			validateScores(response?.scores, input.documents.length);
 			return response;
 		} catch (error) {
 			if (error instanceof ModelRequestError && error.status) {
 				attemptOutcome = "http_error";
 				httpStatus = error.status;
+			} else if (error instanceof ModelRequestError || error instanceof SyntaxError) {
+				attemptOutcome = "invalid_response";
 			} else if (signal?.aborted) {
 				attemptOutcome = "cancelled";
 			} else if (error instanceof DOMException && error.name === "TimeoutError") {
@@ -514,13 +492,6 @@ export class RerankerService {
 	}
 
 	private processResponse(response: RerankerResponse, input: RerankerInput): RankedDocument[] {
-		if (
-			!Array.isArray(response?.scores) ||
-			response.scores.length !== input.documents.length ||
-			!response.scores.every(Number.isFinite)
-		) {
-			throw new Error("Incomplete or invalid reranking scores");
-		}
 		return input.documents
 			.map((document, originalIndex) => ({
 				content: document.content,

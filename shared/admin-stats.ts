@@ -1,3 +1,4 @@
+import type { BillingDestination, CollectionHealth } from "./operations";
 import type { ToolKind } from "./tool-activity.js";
 import type { ToolChannel } from "./tool-channels.js";
 import type { ToolOutcome } from "./tool-outcomes.js";
@@ -37,6 +38,9 @@ export interface AdminMetricStats {
 
 export interface AdminBillingStats {
 	history_complete: boolean;
+	invoice_destination: BillingDestination;
+	receipt_events: number;
+	receipt_matches: number;
 	synced_at: string | null;
 	new_subscribers: AdminMetricStats;
 	renewing_subscribers: AdminMetricStats;
@@ -90,6 +94,9 @@ export type AdminToolLatency = Record<ToolKind, AdminToolLatencySeries>;
 
 export interface AdminModelStageLatency {
 	stage: ModelCostCategory;
+	scope: "collector" | "search";
+	superseded: number;
+	cancelled: number;
 	provider: string;
 	samples: number;
 	errors: number;
@@ -118,11 +125,18 @@ export interface AdminOpsAlert {
 }
 
 export interface AdminSystemHealth {
+	collection: CollectionHealth | null;
 	circuits: AdminOpenCircuit[];
 	ops_alerts: AdminOpsAlert[];
 }
 
 export interface AdminSearchQuality {
+	search_samples: number;
+	semantic_lost: number;
+	read_followups: number;
+	indexed_reads: number;
+	official_reads: number;
+	extracted_reads: number;
 	total_searches: number;
 	cache_hits: number;
 	fetch_total: number;
@@ -142,6 +156,9 @@ export interface AdminSearchQuality {
 }
 
 export interface AdminFunnelSummary {
+	partial: boolean;
+	precise_from: string | null;
+	activated: number;
 	events: Record<string, number>;
 	oauth_clients: number;
 	oauth_sessions: number;

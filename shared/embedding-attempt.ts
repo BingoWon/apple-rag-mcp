@@ -10,6 +10,7 @@ export const embeddingAttempts = z.array(
 			"success",
 			"timeout",
 			"cancelled",
+			"superseded",
 			"http_error",
 			"invalid_response",
 			"network_error",

@@ -1,12 +1,6 @@
 import type { FunnelChannel, FunnelEvent } from "../../shared/funnel-events.js";
 import type { WaitUntilContext } from "../services/d1-utils.js";
 
-const SGT_OFFSET_MS = 8 * 3_600_000;
-
-export function funnelDay(now = Date.now()): string {
-	return new Date(now + SGT_OFFSET_MS).toISOString().slice(0, 10);
-}
-
 /** Safely read Hono's executionCtx (which throws when absent in unit tests). */
 export function optionalExecutionCtx(c: {
 	executionCtx: WaitUntilContext;
@@ -30,17 +24,17 @@ export function recordFunnelEvent(
 	now = Date.now(),
 ): void {
 	if (!db) return;
-	const day = funnelDay(now);
+	const minute = Math.floor(now / 60000) * 60000;
 	try {
 		const work = Promise.resolve()
 			.then(() =>
 				db
 					.prepare(
-						`INSERT INTO funnel_daily (day, event, channel, count)
-						 VALUES (?, ?, ?, 1)
-						 ON CONFLICT(day, event, channel) DO UPDATE SET count = count + 1`,
+						`INSERT INTO funnel_buckets (starts_at,minutes,event,channel,count)
+						 VALUES (?, 1, ?, ?, 1)
+						 ON CONFLICT(starts_at, minutes, event, channel) DO UPDATE SET count = count + 1`,
 					)
-					.bind(day, event, channel)
+					.bind(minute, event, channel)
 					.run(),
 			)
 			.then(() => undefined)

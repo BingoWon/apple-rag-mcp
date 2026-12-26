@@ -1,7 +1,7 @@
 {
 	"name": "apple-rag-cli",
-	"version": "2.1.5",
-	"description": "Give shell-based agents tools to search Apple docs and WWDC transcripts, browse SwiftUI and UIKit topics, and read source pages.",
+	"version": "2.1.6",
+	"description": "Give shell-based agents tools to search Apple docs and WWDC transcripts, browse Apple framework topics, and read source pages.",
 	"keywords": [
 		"apple",
 		"apple-docs",

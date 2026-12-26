@@ -47,7 +47,7 @@ export function fetchOutput(
 	return {
 		account,
 		ok: true,
-		outcome: page.provider === "index" ? "success" : "degraded",
+		outcome: page.degradation ? "degraded" : "success",
 		requested_url: requestedUrl,
 		url: page.url,
 		title: page.title,

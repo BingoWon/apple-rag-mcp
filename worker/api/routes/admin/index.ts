@@ -121,6 +121,7 @@ const circuitActionSchema = z.strictObject({
 			"embedding:SiliconFlow",
 			"rerank:typesafe",
 			"rerank:zenmux",
+			"rerank:microsoft",
 			"rerank:deepinfra",
 			"fetch:firecrawl",
 		])

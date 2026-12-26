@@ -10,7 +10,7 @@ import {
 import { cleanQuerySafely } from "../services/query-cleaner.js";
 import { buildRateLimitMessage, extractClientInfo, searchTrace } from "../services/request-info.js";
 import { readEdgeJsonWithStale, writeEdgeJsonWithStale } from "../shared/edge-cache.js";
-import { recordFunnelEvent } from "../shared/funnel.js";
+
 import type { RequestTiming } from "../shared/timing.js";
 import { isAppleUrl, publicUrl } from "../shared/web-url.js";
 import { accountStatus } from "./account.js";
@@ -144,7 +144,6 @@ export class ToolService {
 			timing?.add("quota", Date.now() - quotaStart);
 			signal.throwIfAborted();
 			if (!quota.allowed) {
-				recordFunnelEvent(this.services.db, this.services.ctx, "rate_limit_hit", channel);
 				log({ outcome: "limited", statusCode: 429, reason: "RATE_LIMIT_EXCEEDED" });
 				return {
 					ok: false,
@@ -164,6 +163,7 @@ export class ToolService {
 				let listing: BrowseData | null = null;
 				let staleListing: BrowseData | null = null;
 				let browseCacheHit = false;
+				let stale = false;
 				if (prefetchedBrowse) {
 					const cacheStart = Date.now();
 					const cached = await prefetchedBrowse;
@@ -196,6 +196,7 @@ export class ToolService {
 						if (staleListing && !signal.aborted && !(error instanceof CatalogError)) {
 							timing?.add("cache", 0, "stale");
 							listing = staleListing;
+							stale = true;
 							browseCacheHit = true;
 						} else {
 							throw error;
@@ -213,6 +214,7 @@ export class ToolService {
 					statusCode: 200,
 					resultCount: listing.items.length,
 					cacheHit: browseCacheHit,
+					reason: stale ? "STALE_CACHE_FALLBACK" : null,
 				});
 			} else if ("query" in data) {
 				const rag = await this.services.rag.query({
@@ -247,7 +249,7 @@ export class ToolService {
 				log({
 					outcome: result.outcome,
 					statusCode: 200,
-					reason: page.provider === "index" ? null : "LIVE_READ_FALLBACK",
+					reason: page.degradation ?? null,
 					actualUrl: page.url,
 					pageId: page.pageId,
 					contentSource: page.source,

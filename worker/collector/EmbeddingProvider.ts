@@ -1,166 +1,139 @@
 import {
-	DEEPINFRA_EMBEDDINGS_URL,
-	EMBEDDING_DIMENSIONS,
+	type EmbeddingConfig,
+	embeddingCircuitId,
+	embeddingProviders,
 	embeddingUsage,
-	normalizedVector,
-	SILICONFLOW_EMBEDDINGS_URL,
+	openEmbeddingCircuits,
+	type Provider,
 } from "../services/embedding";
+import { EMBEDDING_DIMENSIONS, normalizedVector } from "../services/model-contracts";
 import { DEEPINFRA_CONFIG, ModelRequestError, postModelJson } from "../services/model-request";
 import type { ModelUsageRecorder } from "../services/model-usage";
+import { isFatalProviderStatus, tripProviderCircuit } from "../shared/provider-circuit";
 
 const BUDGET_MS = 120_000;
-const MAX_ATTEMPTS = 5;
-
-export type CollectorEmbeddingCredentials =
-	| string
-	| {
-			siliconFlowApiKey?: string;
-			deepInfraApiKey?: string;
-	  };
-
-interface BatchProvider {
-	readonly name: "SiliconFlow" | "DeepInfra";
-	readonly url: string;
-	readonly apiKey: string;
-	readonly currency: "CNY" | "USD";
-	readonly batchSize: number;
-	readonly includeDimensions: boolean;
-}
-
 interface EmbeddingBatch {
-	data: { index: number; embedding: number[] }[];
+	data: { index: number; embedding: number[] | string }[];
 	usage?: { prompt_tokens?: number };
 }
 
-function resolveProviders(credentials: CollectorEmbeddingCredentials): BatchProvider[] {
-	if (typeof credentials === "string") {
-		return credentials
-			? [
-					{
-						name: "DeepInfra",
-						url: DEEPINFRA_EMBEDDINGS_URL,
-						apiKey: credentials,
-						currency: "USD",
-						batchSize: 32,
-						includeDimensions: false,
-					},
-				]
-			: [];
-	}
-	const providers: BatchProvider[] = [];
-	if (credentials.siliconFlowApiKey) {
-		providers.push({
-			name: "SiliconFlow",
-			url: SILICONFLOW_EMBEDDINGS_URL,
-			apiKey: credentials.siliconFlowApiKey,
-			currency: "CNY",
-			batchSize: 16,
-			includeDimensions: true,
-		});
-	}
-	if (credentials.deepInfraApiKey) {
-		providers.push({
-			name: "DeepInfra",
-			url: DEEPINFRA_EMBEDDINGS_URL,
-			apiKey: credentials.deepInfraApiKey,
-			currency: "USD",
-			batchSize: 32,
-			includeDimensions: false,
-		});
-	}
-	return providers;
-}
-
-async function encodeWithProvider(
+async function encode(
+	provider: Provider,
 	texts: string[],
-	provider: BatchProvider,
-	deadline: number,
-	maxAttempts: number,
-	record?: ModelUsageRecorder,
+	env: EmbeddingConfig,
+	timeoutMs: number,
+	report: ModelUsageRecorder,
 ) {
-	let failure = new Error("Embedding time budget exhausted");
-	for (let attempt = 0; attempt < maxAttempts; attempt++) {
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) break;
-		let inputTokens: number | undefined;
-		let delay: number;
-		try {
-			const result = await postModelJson<EmbeddingBatch>(
-				provider.url,
-				provider.apiKey,
-				{
-					model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
-					input: texts,
-					encoding_format: "float",
-					...(provider.includeDimensions ? { dimensions: EMBEDDING_DIMENSIONS } : {}),
-				},
-				AbortSignal.timeout(Math.min(30_000, remaining)),
-			);
-			inputTokens = result?.usage?.prompt_tokens;
-			if (!Array.isArray(result?.data) || result.data.length !== texts.length)
-				throw Error("Invalid embedding count");
-			return result.data
-				.sort((a, b) => a.index - b.index)
-				.map((item, i) => {
-					if (item.index !== i) throw Error("Invalid embedding index");
-					return normalizedVector(item.embedding);
-				});
-		} catch (error) {
-			const modelError = error instanceof ModelRequestError ? error : null;
-			failure = Error(
-				modelError?.status
-					? `HTTP ${modelError.status}`
-					: (modelError?.message ?? "Embedding request failed"),
-			);
-			if (modelError?.retryable === false || attempt + 1 >= maxAttempts) break;
-			delay =
-				modelError?.retryAt && Number.isFinite(modelError.retryAt)
-					? Math.max(0, modelError.retryAt - Date.now())
-					: 1000 * 2 ** attempt;
-		} finally {
-			record?.({ ...embeddingUsage(inputTokens, provider.currency), provider: provider.name });
-		}
-		if (delay >= deadline - Date.now()) break;
-		await new Promise((resolve) => setTimeout(resolve, delay));
+	const started = Date.now();
+	const signal = AbortSignal.timeout(timeoutMs);
+	let tokens: number | undefined;
+	let outcome = "success";
+	let status: number | undefined;
+	const apiKey = env[provider.key]!;
+	try {
+		const result = await postModelJson<EmbeddingBatch>(
+			provider.url,
+			apiKey,
+			{
+				model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
+				input: texts,
+				encoding_format: "float",
+				...(provider.name === "SiliconFlow" ? { dimensions: EMBEDDING_DIMENSIONS } : {}),
+			},
+			signal,
+		);
+		tokens = result?.usage?.prompt_tokens;
+		if (!Array.isArray(result?.data) || result.data.length !== texts.length)
+			throw new ModelRequestError("Invalid embedding count", true);
+		return result.data
+			.sort((a, b) => a.index - b.index)
+			.map((item, i) => {
+				if (item?.index !== i) throw new ModelRequestError("Invalid embedding index", true);
+				return normalizedVector(item.embedding);
+			});
+	} catch (error) {
+		const modelError = error instanceof ModelRequestError ? error : null;
+		status = modelError?.status;
+		outcome = signal.aborted
+			? "timeout"
+			: status
+				? "http_error"
+				: modelError || error instanceof SyntaxError
+					? "invalid_response"
+					: "network_error";
+		if (isFatalProviderStatus(status))
+			await tripProviderCircuit(env.DB, undefined, {
+				provider: embeddingCircuitId(provider),
+				apiKey,
+				httpStatus: status,
+				alertUrl: env.TELEGRAM_ALERT_BOT_URL,
+			});
+		throw new ModelRequestError(
+			status ? `HTTP ${status}` : (modelError?.message ?? "Embedding request failed"),
+			modelError?.retryable ?? true,
+			status,
+			modelError?.retryAt,
+		);
+	} finally {
+		report({
+			...embeddingUsage(tokens, provider.currency),
+			provider: provider.name,
+			model: DEEPINFRA_CONFIG.EMBEDDING_MODEL,
+			elapsedMs: Date.now() - started,
+			timeoutMs,
+			httpStatus: status,
+			attemptOutcome: outcome,
+		});
 	}
-	throw failure;
 }
 
-// Keep the completed prefix on partial failure. The collector commits only whole
-// documents, including unchanged pages that do not need an embedding at all.
+// Retry only the unfinished prefix. A smaller backup must re-slice at exactly
+// the first uncommitted index, including after a partial success.
 export async function createEmbeddings(
 	texts: string[],
-	credentials: CollectorEmbeddingCredentials,
+	env: EmbeddingConfig,
 	record?: ModelUsageRecorder,
 ) {
 	const vectors: number[][] = [];
 	const deadline = Date.now() + BUDGET_MS;
-	const providers = resolveProviders(credentials);
-	try {
-		if (texts.length && providers.length === 0) throw Error("Missing embedding credential");
-		let activeIndex = 0;
-		for (let i = 0; i < texts.length; ) {
-			const primary = providers[activeIndex]!;
-			const slice = texts.slice(i, i + primary.batchSize);
-			let lastError: unknown;
-			let batchVectors: number[][] | null = null;
-			for (let pIdx = activeIndex; pIdx < providers.length; pIdx++) {
-				const provider = providers[pIdx]!;
-				const attempts = pIdx < providers.length - 1 ? 2 : MAX_ATTEMPTS;
-				try {
-					batchVectors = await encodeWithProvider(slice, provider, deadline, attempts, record);
-					activeIndex = pIdx;
+	if (!texts.length) return { vectors, error: null };
+	const operationId = crypto.randomUUID();
+	let attemptNo = 0;
+	const report: ModelUsageRecorder = (event) =>
+		record?.({ ...event, operationId, attemptNo: ++attemptNo });
+	const providers = embeddingProviders(env);
+	const blocked = await openEmbeddingCircuits(env, providers);
+	const available = providers.filter((p) => !blocked.has(p.name));
+	let failure = new Error(
+		providers.length ? "All embedding circuits are open" : "Missing embedding credential",
+	);
+	for (const [index, provider] of available.entries()) {
+		const backup = index + 1 < available.length;
+		const maxAttempts = backup ? 2 : 5;
+		let attempt = 0;
+		while (vectors.length < texts.length && Date.now() < deadline) {
+			const pending = texts.slice(vectors.length, vectors.length + provider.batchSize);
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) break;
+			try {
+				const result = await encode(provider, pending, env, Math.min(30_000, remaining), report);
+				vectors.push(...result);
+				attempt = 0;
+			} catch (error) {
+				failure = error instanceof Error ? error : Error("Embedding failed");
+				if (!(error instanceof ModelRequestError) || !error.retryable || ++attempt >= maxAttempts)
 					break;
-				} catch (error) {
-					lastError = error;
-				}
+				const delay = error.retryAt
+					? Math.max(0, error.retryAt - Date.now())
+					: 1000 * 2 ** (attempt - 1);
+				if (delay >= deadline - Date.now() || (backup && delay > 1000)) break;
+				await new Promise((resolve) => setTimeout(resolve, delay));
 			}
-			if (!batchVectors) throw lastError ?? Error("Embedding failed");
-			vectors.push(...batchVectors);
-			i += slice.length;
 		}
-		return { vectors, error: null };
-	} catch (error) {
-		return { vectors, error: error instanceof Error ? error : Error("Embedding failed") };
+		if (vectors.length === texts.length) return { vectors, error: null };
 	}
+	return {
+		vectors,
+		error: Date.now() >= deadline ? Error("Embedding time budget exhausted") : failure,
+	};
 }

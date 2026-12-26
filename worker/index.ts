@@ -31,6 +31,7 @@ import {
 import type { WaitUntilContext } from "./services/d1-utils.js";
 import { runScheduledDigests } from "./services/doc-digest.js";
 import { createServices } from "./services/index.js";
+import { checkServiceHealth } from "./services/service-health";
 import { maintainUsage } from "./services/usage-retention";
 import { recordFunnelEvent } from "./shared/funnel.js";
 import { setGlobalAlertUrl } from "./shared/logger.js";
@@ -358,6 +359,7 @@ export default {
 
 	async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
 		setGlobalAlertUrl(env.TELEGRAM_ALERT_BOT_URL);
+		if (event.cron === "3-58/5 * * * *") return checkServiceHealth(env, event.scheduledTime);
 		if (event.cron === "7 * * * *") {
 			configureTelegram({
 				default: env.TELEGRAM_DEFAULT_BOT_URL,

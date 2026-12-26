@@ -39,6 +39,7 @@ export interface StoredWebPage {
 }
 
 export interface ReadPage extends StoredWebPage {
+	degradation?: "STALE_CACHE_FALLBACK" | "INDEX_UNAVAILABLE" | "UPSTREAM_FALLBACK";
 	pageId: string | null;
 	cacheHit: boolean;
 }
@@ -128,6 +129,7 @@ export class PageReader {
 				status: 200,
 				pageId: stored.page.id,
 				cacheHit: stored.cacheHit,
+				...(stored.stale ? { degradation: "STALE_CACHE_FALLBACK" as const } : {}),
 			};
 		const indexAvailable = stored !== undefined;
 		const cached =
@@ -187,14 +189,23 @@ export class PageReader {
 				.enqueuePage(page.url)
 				.catch(() => logger.warn("Could not schedule the official page for indexing."));
 		}
-		return { ...page, pageId: null, cacheHit: false };
+		return {
+			...page,
+			pageId: null,
+			cacheHit: false,
+			...(!indexAvailable && isAppleUrl(url)
+				? { degradation: "INDEX_UNAVAILABLE" as const }
+				: page.source === "apple" && page.provider === "firecrawl"
+					? { degradation: "UPSTREAM_FALLBACK" as const }
+					: {}),
+		};
 	}
 
 	private async indexed(
 		url: string,
 		timing?: RequestTiming,
 		prefetchedCache?: Promise<StaleCacheRead<PageResult>>,
-	): Promise<{ page: PageResult | null; cacheHit: boolean } | undefined> {
+	): Promise<{ page: PageResult | null; cacheHit: boolean; stale?: boolean } | undefined> {
 		const cacheKey = pageEdgeCacheKey(url);
 		const cacheStart = Date.now();
 		const cached = prefetchedCache

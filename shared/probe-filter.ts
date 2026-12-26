@@ -1,32 +1,38 @@
 export type ToolLogTable = "search_logs" | "fetch_logs" | "browse_logs";
 
-const PROBE_CLIENT_NAMES = [
-	"faceabotprobe",
+const agents = [
 	"brickbluebot",
+	"kitscout-livecheck",
 	"mcpyp-incremental",
+	"faceabotprobe",
+	"teppi-probe",
+	"agentvalcon-collector",
+	"agent-collector",
+	"agent-index",
 	"evyai mcp check",
-] as const;
+	"rokmcp-collector",
+	"storkmcpdirectory",
+	"botco-mcp-check",
+	"mcp-ad-measurement",
+]
+	.map((name) => `'${name}'`)
+	.join(",");
 
-/**
- * Returns a SQL boolean predicate that evaluates to TRUE for genuine user traffic
- * and FALSE for automated MCP directory/registry probes and empty-arg scanner bursts.
- */
-export function notProbeSql(table: ToolLogTable): string {
-	const nameList = PROBE_CLIENT_NAMES.map((n) => `'${n}'`).join(",");
-	const clientChecks = [
-		`lower(coalesce(client_name,'')) NOT IN (${nameList})`,
-		"instr(lower(coalesce(client_name,'')), 'probe') = 0",
-		"instr(lower(coalesce(client_name,'')), 'crawler') = 0",
-		"instr(lower(coalesce(reported_client,'')), 'probe') = 0",
+// Compare the first product token so version suffixes don't change attribution.
+export function notProbeSql(table: ToolLogTable, alias: "" | "f." | "s." = ""): string {
+	const ua = `lower(trim(coalesce(${alias}client_name,'')))`;
+	const product = `substr(${ua},1,instr(${ua}||'/','/')-1)`;
+	const checks = [
+		`NOT (${product}='mozilla' AND instr(${ua},'compatible')>0 AND (instr(${ua},'crawler')>0 OR instr(${ua},'probe')>0))`,
+		`${product} NOT IN (${agents})`,
+		`instr(${product},'probe')=0 AND instr(${product},'crawler')=0`,
+		`instr(lower(coalesce(${alias}reported_client,'')),'probe')=0`,
 	];
-	if (table === "search_logs") {
-		clientChecks.push(
-			"NOT (outcome = 'invalid' AND error_code = 'INVALID_ARGUMENTS' AND trim(coalesce(requested_query,'')) = '')",
-		);
-	} else if (table === "fetch_logs") {
-		clientChecks.push(
-			"NOT (outcome = 'invalid' AND error_code = 'INVALID_ARGUMENTS' AND trim(coalesce(requested_url,'')) = '')",
+	if (table !== "browse_logs") {
+		const field = table === "search_logs" ? "requested_query" : "requested_url";
+		checks.push(
+			`NOT (${alias}outcome='invalid' AND coalesce(${alias}error_code,'')='INVALID_ARGUMENTS' AND trim(coalesce(${alias}${field},''))='')`,
 		);
 	}
-	return `(${clientChecks.join(" AND ")})`;
+	return "(" + checks.join(" AND ") + ")";
 }

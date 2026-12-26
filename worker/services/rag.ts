@@ -167,7 +167,7 @@ export class RAGService {
 			}
 			throw error;
 		} finally {
-			this.ctx.waitUntil(usage.flush());
+			this.ctx.waitUntil(embedding.drain().then(() => usage.flush()));
 			if (!signal?.aborted)
 				this.reportOutcome(
 					trace,
@@ -192,7 +192,10 @@ export class RAGService {
 	) {
 		const embeddingIssue =
 			!embeddingCacheHit &&
-			(!attempts.length || attempts.some((attempt) => attempt.outcome !== "success"));
+			(!attempts.length ||
+				attempts.some(
+					(attempt) => attempt.outcome !== "success" && attempt.outcome !== "superseded",
+				));
 		const lostPath = result?.degradations.find((reason) => reason.endsWith("_UNAVAILABLE"));
 		if (!embeddingIssue && !ranking && result && !lostPath) return;
 		let status = "Search completed";

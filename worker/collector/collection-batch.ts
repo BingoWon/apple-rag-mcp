@@ -5,12 +5,16 @@ import type { DatabaseRecord } from "./types";
 
 type Failure =
 	| "missing_subtitles"
+	| "too_large"
+	| "access_denied"
 	| "missing_json"
 	| "unsupported"
 	| "empty_content"
 	| "embedding"
 	| "transient";
 export function classifyFailure(reason: string): Failure {
+	if (reason === "Response exceeds the content size limit.") return "too_large";
+	if (/^HTTP (401|403|451)\b/.test(reason)) return "access_denied";
 	if (/^(NO_SUBTITLES|EMPTY_TRANSCRIPT):/.test(reason)) return "missing_subtitles";
 	if (reason.startsWith("DOCUMENT_JSON_UNAVAILABLE:")) return "missing_json";
 	if (reason.startsWith("UNSUPPORTED_DOCUMENT:")) return "unsupported";
@@ -55,8 +59,15 @@ function revisitMinutes(
 ): number | null {
 	if (item.kind === "subtitles") return 1;
 	if (item.kind === "redirect" && !pending) return 30 * 1440;
-	if (item.kind === "failed" && item.failure === "missing_subtitles") return 30 * 1440;
-	if (item.kind === "failed" && (item.failure === "missing_json" || item.failure === "unsupported"))
+	if (
+		item.kind === "failed" &&
+		["missing_subtitles", "too_large", "unsupported"].includes(item.failure)
+	)
+		return 30 * 1440;
+	if (
+		item.kind === "failed" &&
+		(item.failure === "missing_json" || item.failure === "access_denied")
+	)
 		return 7 * 1440;
 	if (item.kind === "failed" || pending) {
 		const delays = [15, 60, 360, 1440, 7 * 1440];
