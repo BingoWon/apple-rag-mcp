@@ -2,6 +2,8 @@ import {
 	type CallToolResult,
 	createMcpHandler,
 	McpServer,
+	ProtocolError,
+	ProtocolErrorCode,
 	preloadSchemas,
 } from "@modelcontextprotocol/server";
 import { browseInputSchema } from "../../shared/browse.js";
@@ -25,6 +27,33 @@ preloadSchemas();
 
 const SERVER_INSTRUCTIONS =
 	"Choose the tool that answers the task. Use search for a specific Apple API or WWDC question, browse to explore indexed topics, or fetch to read a known URL directly. Cite the source when the retrieved evidence answers the question.";
+
+const CLIENT_PROTOCOL_ERROR_PREFIXES = [
+	"Bad Request:",
+	"Rejected inbound request",
+	"Rejected 2025-era request",
+	"Invalid Request:",
+	"Not Acceptable:",
+	"Unsupported Media Type:",
+	"Method not allowed",
+	"Conflict:",
+	"Invalid Host header:",
+	"Invalid Origin header:",
+	"Unsupported protocol version:",
+	"Request body too large",
+	"Payload Too Large",
+	"Event store not configured",
+	"Invalid event ID format",
+	"Session not found",
+];
+
+function isClientProtocolError(error: Error): boolean {
+	if (error instanceof SyntaxError) return true;
+	if (ProtocolError.isInstance(error)) {
+		return error.code !== ProtocolErrorCode.InternalError;
+	}
+	return CLIENT_PROTOCOL_ERROR_PREFIXES.some((prefix) => error.message.startsWith(prefix));
+}
 
 export type MCPProtocolEvent = "mcp_initialize" | "mcp_tools_list" | "mcp_auth_challenge";
 
@@ -63,6 +92,19 @@ export class MCPProtocolHandler {
 		let services: Services | undefined;
 		const activeToolCalls = new Set<Promise<CallToolResult>>();
 		let authFailure: Error | undefined;
+		let responseStatus: number | undefined;
+		const bufferedProtocolErrors: Error[] = [];
+		const reportProtocolError = (error: Error, status?: number) => {
+			if (request.signal.aborted || authFailure) return;
+			const is4xx = status !== undefined && status >= 400 && status < 500;
+			if (is4xx || isClientProtocolError(error)) {
+				logger.warn(
+					`MCP client protocol rejection${status !== undefined ? ` (HTTP ${status})` : ""}: ${error.message}`,
+				);
+				return;
+			}
+			void logger.error(`MCP protocol error: ${error.message}`);
+		};
 		const trackTool = (promise: Promise<CallToolResult>) => {
 			activeToolCalls.add(promise);
 			promise.finally(() => activeToolCalls.delete(promise)).catch(() => {});
@@ -90,14 +132,23 @@ export class MCPProtocolHandler {
 				// beside the per-request 2026-07-28 path.
 				legacy: "stateless",
 				onerror: (error) => {
-					if (!request.signal.aborted && !authFailure) {
-						void logger.error(`MCP protocol error: ${error.message}`);
+					if (request.signal.aborted || authFailure) return;
+					if (responseStatus === undefined) {
+						bufferedProtocolErrors.push(error);
+					} else {
+						reportProtocolError(error, responseStatus);
 					}
 				},
 			},
 		);
 		try {
 			const response = await handler.fetch(request);
+			responseStatus = response.status;
+			if (!authFailure) {
+				for (const error of bufferedProtocolErrors.splice(0)) {
+					reportProtocolError(error, responseStatus);
+				}
+			}
 			if (authFailure) {
 				const invalid = authFailure instanceof MCPAuthenticationError;
 				if (invalid) this.onEvent?.("mcp_auth_challenge");
@@ -122,6 +173,11 @@ export class MCPProtocolHandler {
 				headers,
 			});
 		} finally {
+			if (responseStatus === undefined && !authFailure) {
+				for (const error of bufferedProtocolErrors.splice(0)) {
+					reportProtocolError(error, 500);
+				}
+			}
 			await handler.close();
 			// Wait for all in-flight tool calls (including legacy batches) to finish cleanup/refunds.
 			if (activeToolCalls.size > 0) await Promise.allSettled([...activeToolCalls]);

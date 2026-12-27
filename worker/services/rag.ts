@@ -19,6 +19,24 @@ import { SearchEngine } from "./search-engine.js";
 export const SEARCH_CACHE = "search-v3";
 const SEARCH_CACHE_TTL_SECONDS = 180;
 const SEARCH_STALE_TTL_SECONDS = 86_400;
+const EMBEDDING_RECOVERY_WINDOW_MS = 10 * 60_000;
+const EMBEDDING_RECOVERY_ALERT_THRESHOLD = 3;
+const embeddingRecoveryHistory = new Map<string, number[]>();
+
+export function resetEmbeddingRecoveryAlerts(): void {
+	embeddingRecoveryHistory.clear();
+}
+
+function recordEmbeddingRecovery(key: string, now = Date.now()): number {
+	const cutoff = now - EMBEDDING_RECOVERY_WINDOW_MS;
+	const recent = (embeddingRecoveryHistory.get(key) ?? []).filter((ts) => ts >= cutoff);
+	recent.push(now);
+	if (embeddingRecoveryHistory.size >= 64 && !embeddingRecoveryHistory.has(key)) {
+		embeddingRecoveryHistory.delete(embeddingRecoveryHistory.keys().next().value!);
+	}
+	embeddingRecoveryHistory.set(key, recent);
+	return recent.length;
+}
 
 export function searchCacheKey(
 	country: string | undefined,
@@ -236,6 +254,19 @@ export class RAGService {
 						.join(",") || "none"
 				}:${result ? (result.count > 0 ? "hits" : "empty") : "failed"}`
 			: null;
+		// Suppress Telegram noise on isolated self-healed embedding recoveries when the backup
+		// provider already returned a valid vector and ranking/retrieval completed cleanly.
+		// Still log to Workers observability and alert if recoveries become sustained (>= 3 in 10m).
+		if (result && !lostPath && !ranking && embeddingIssue && embeddingAlertKey) {
+			const count = recordEmbeddingRecovery(embeddingAlertKey);
+			if (count < EMBEDDING_RECOVERY_ALERT_THRESHOLD) {
+				logger.warn(
+					`[${this.channel.toUpperCase()}][MODEL] ${lines.join(" | ")} request_id=${trace.requestId} (self-healed ${count}/${EMBEDDING_RECOVERY_ALERT_THRESHOLD})`,
+				);
+				return;
+			}
+			lines[0] = `Sustained embedding recovery (${count}x/10m): results=${result.count}, elapsed_ms=${elapsedMs}`;
+		}
 		const key = [ranking?.key, embeddingAlertKey, dbAlertKey, status].filter(Boolean).join(":");
 		this.reportFailure(key, lines.join("\n"), trace);
 	}
