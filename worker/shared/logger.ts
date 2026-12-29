@@ -1,7 +1,10 @@
+import { deleteEdgeKey, readEdgeJson, writeEdgeJsonNow } from "./edge-cache.js";
 import { sendTelegram } from "./telegram.js";
 
 let globalAlertUrl: string | undefined;
 const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const ALERT_COOLDOWN_SECONDS = Math.ceil(ALERT_COOLDOWN_MS / 1000);
+const ALERT_CACHE_NAMESPACE = "alert-dedup-v1";
 const recentAlerts = new Map<string, number>();
 
 function alertSignature(prefix: string, msg: string): string {
@@ -53,8 +56,18 @@ export class Logger {
 		if (recentAlerts.size >= 128) recentAlerts.delete(recentAlerts.keys().next().value!);
 		recentAlerts.set(key, now);
 
+		// Cross-isolate POP-level cooldown via Edge Cache (independent of D1).
+		const edgeHit = await readEdgeJson<{ at: number }>(ALERT_CACHE_NAMESPACE, key);
+		if (edgeHit && now - edgeHit.at < ALERT_COOLDOWN_MS) {
+			return;
+		}
+		await writeEdgeJsonNow(ALERT_CACHE_NAMESPACE, key, { at: now }, ALERT_COOLDOWN_SECONDS);
+
 		const delivered = await sendTelegram(target, `${this.prefix} ${msg}`);
-		if (!delivered && recentAlerts.get(key) === now) recentAlerts.delete(key);
+		if (!delivered) {
+			if (recentAlerts.get(key) === now) recentAlerts.delete(key);
+			await deleteEdgeKey(ALERT_CACHE_NAMESPACE, key);
+		}
 	}
 }
 

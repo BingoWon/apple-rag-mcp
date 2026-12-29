@@ -4,7 +4,9 @@
  */
 import { Hono } from "hono";
 import { canonicalIP } from "../../../shared/ip";
+import { invalidateAuthorizedIpCache } from "../../services/ip-authentication";
 import { extractClientInfo } from "../../services/request-info";
+import { optionalExecutionCtx } from "../../shared/funnel";
 import { ApiErrorCode } from "../constants/error-codes";
 import { authMiddleware } from "../middleware/auth";
 import type { User } from "../types";
@@ -166,6 +168,7 @@ app.post("/", async (c) => {
 		)
 			.bind(id, user.id, ip_address, name, now, now)
 			.run();
+		await invalidateAuthorizedIpCache(ip_address, optionalExecutionCtx(c));
 
 		const newIP = await c.env.DB.prepare(
 			"SELECT id, ip_address, name, last_used_at, created_at, updated_at FROM user_authorized_ips WHERE id = ?",
@@ -310,6 +313,11 @@ app.delete("/:id", async (c) => {
 	const { id } = c.req.param();
 
 	try {
+		const existing = await c.env.DB.prepare(
+			"SELECT ip_address FROM user_authorized_ips WHERE id = ? AND user_id = ?",
+		)
+			.bind(id, user.id)
+			.first<{ ip_address: string }>();
 		const result = await c.env.DB.prepare(
 			"DELETE FROM user_authorized_ips WHERE id = ? AND user_id = ?",
 		)
@@ -328,6 +336,7 @@ app.delete("/:id", async (c) => {
 				404,
 			);
 		}
+		await invalidateAuthorizedIpCache(existing?.ip_address, optionalExecutionCtx(c));
 
 		return c.json({
 			success: true,

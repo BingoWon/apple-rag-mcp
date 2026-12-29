@@ -1,3 +1,5 @@
+import { invalidateAuthorizedIpCache } from "../../../services/ip-authentication";
+import { optionalExecutionCtx } from "../../../shared/funnel";
 import { logger } from "../../utils/logger.js";
 import { createOpenAPIApp } from "../../utils/openapi";
 import { parsePagination } from "../../utils/pagination";
@@ -105,6 +107,10 @@ app.delete("/:id", async (c) => {
 				404,
 			);
 		}
+		await invalidateAuthorizedIpCache(
+			typeof existingIP.ip_address === "string" ? existingIP.ip_address : undefined,
+			optionalExecutionCtx(c),
+		);
 
 		return c.json({
 			success: true,

@@ -57,11 +57,25 @@ function isClientProtocolError(error: Error): boolean {
 
 export type MCPProtocolEvent = "mcp_initialize" | "mcp_tools_list" | "mcp_auth_challenge";
 
+function sanitizeAuthErrorDetail(error: unknown): string {
+	const raw = error instanceof Error ? error.message : String(error);
+	return raw
+		.replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+		.replace(
+			/\b(?:at_[a-f0-9]{16,}|ar_mcp_[ar]_\S+|sk-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,})\b/g,
+			"[REDACTED]",
+		)
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 160);
+}
+
 export class MCPProtocolHandler {
 	constructor(
 		private servicesFactory: () => Services | Promise<Services>,
 		private authenticate: (request: Request) => Promise<AuthContext>,
 		private onEvent?: (event: MCPProtocolEvent) => void,
+		private waitUntil?: (promise: Promise<unknown>) => void,
 	) {}
 
 	async handleRequest(request: Request): Promise<Response> {
@@ -92,6 +106,7 @@ export class MCPProtocolHandler {
 		let services: Services | undefined;
 		const activeToolCalls = new Set<Promise<CallToolResult>>();
 		let authFailure: Error | undefined;
+		let authFailureDetail: string | undefined;
 		let responseStatus: number | undefined;
 		const bufferedProtocolErrors: Error[] = [];
 		const reportProtocolError = (error: Error, status?: number) => {
@@ -103,7 +118,8 @@ export class MCPProtocolHandler {
 				);
 				return;
 			}
-			void logger.error(`MCP protocol error: ${error.message}`);
+			const alert = logger.error(`MCP protocol error: ${error.message}`);
+			this.waitUntil?.(alert);
 		};
 		const trackTool = (promise: Promise<CallToolResult>) => {
 			activeToolCalls.add(promise);
@@ -119,10 +135,12 @@ export class MCPProtocolHandler {
 					services = await this.servicesFactory();
 					return this.createServer(services, request, authContext, trackTool, timing);
 				} catch (error) {
-					authFailure =
-						error instanceof MCPAuthenticationError
-							? error
-							: new Error("MCP authentication services unavailable.");
+					if (error instanceof MCPAuthenticationError) {
+						authFailure = error;
+					} else {
+						authFailureDetail = sanitizeAuthErrorDetail(error);
+						authFailure = new Error("MCP authentication services unavailable.");
+					}
 					throw authFailure;
 				}
 			},
@@ -152,7 +170,11 @@ export class MCPProtocolHandler {
 			if (authFailure) {
 				const invalid = authFailure instanceof MCPAuthenticationError;
 				if (invalid) this.onEvent?.("mcp_auth_challenge");
-				if (!invalid) void logger.error("MCP authentication services unavailable.");
+				if (!invalid) {
+					const suffix = authFailureDetail ? ` (${authFailureDetail})` : "";
+					const alert = logger.error(`MCP authentication services unavailable.${suffix}`);
+					this.waitUntil?.(alert);
+				}
 				return Response.json(
 					{ error: invalid ? "Invalid MCP token." : "Service temporarily unavailable." },
 					{

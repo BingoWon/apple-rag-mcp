@@ -82,6 +82,7 @@ async function handleMCPRequest(c: {
 		(request) =>
 			new AuthMiddleware(c.env.DB, c.executionCtx, c.env.JWT_SECRET).optionalAuth(request),
 		(event) => recordFunnelEvent(c.env.DB, c.executionCtx, event, "mcp"),
+		(promise) => c.executionCtx.waitUntil(promise),
 	);
 	const response = handler.handleRequest(c.req.raw);
 	c.executionCtx.waitUntil(response.catch(() => {}));

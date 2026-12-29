@@ -18,6 +18,10 @@ function defaultCache(): Cache | null {
 	return typeof caches !== "undefined" ? caches.default : null;
 }
 
+export function hasEdgeCache(): boolean {
+	return defaultCache() !== null;
+}
+
 async function cacheRequest(namespace: string, key: string): Promise<Request> {
 	const digest = await crypto.subtle.digest("SHA-256", encoder.encode(key));
 	const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -34,6 +38,41 @@ export async function readEdgeJson<T>(namespace: string, key: string): Promise<T
 	} catch {
 		return null;
 	}
+}
+
+export async function writeEdgeJsonNow(
+	namespace: string,
+	key: string,
+	value: unknown,
+	ttlSeconds: number,
+): Promise<void> {
+	const cache = defaultCache();
+	if (!cache || ttlSeconds <= 0) return;
+	try {
+		const req = await cacheRequest(namespace, key);
+		const res = new Response(JSON.stringify(value), {
+			headers: {
+				"Content-Type": "application/json; charset=utf-8",
+				"Cache-Control": `public, max-age=${ttlSeconds}`,
+			},
+		});
+		await cache.put(req, res);
+	} catch {}
+}
+
+export async function deleteEdgeKey(
+	namespace: string,
+	key: string,
+	ctx?: WaitUntilContext,
+): Promise<void> {
+	const cache = defaultCache();
+	if (!cache) return;
+	const work = (async () => {
+		const req = await cacheRequest(namespace, key);
+		await cache.delete(req);
+	})().catch(() => {});
+	if (ctx) ctx.waitUntil(work);
+	else await work;
 }
 
 export function writeEdgeJson(

@@ -1,3 +1,4 @@
+import { deleteEdgeKey, readEdgeJson, writeEdgeJsonNow } from "../shared/edge-cache.js";
 import { sendTelegram } from "../shared/telegram.js";
 import type { Env } from "../shared/types.js";
 import type { WaitUntilContext } from "./d1-utils.js";
@@ -22,7 +23,9 @@ async function sampleWorkerColo(): Promise<string> {
 }
 
 const COOLDOWN_MS = 5 * 60 * 1000;
-// Deduplication is local to the current Worker isolate.
+const COOLDOWN_SECONDS = Math.ceil(COOLDOWN_MS / 1000);
+const ALERT_CACHE_NAMESPACE = "alert-dedup-v1";
+// L1 deduplication is local to the current Worker isolate; L2 Edge Cache shares across isolates.
 const sentAlerts = new Map<string, number>();
 
 export function createModelAlertReporter(
@@ -62,9 +65,17 @@ export function createModelAlertReporter(
 
 		ctx.waitUntil(
 			(async () => {
+				if (alertKey) {
+					const edgeHit = await readEdgeJson<{ at: number }>(ALERT_CACHE_NAMESPACE, alertKey);
+					if (edgeHit && now - edgeHit.at < COOLDOWN_MS) return;
+					await writeEdgeJsonNow(ALERT_CACHE_NAMESPACE, alertKey, { at: now }, COOLDOWN_SECONDS);
+				}
 				if (trace) safeMessage += ` worker_trace_colo=${await sampleWorkerColo()}`;
 				const delivered = await sendTelegram(url, safeMessage);
-				if (!delivered && alertKey && sentAlerts.get(alertKey) === now) sentAlerts.delete(alertKey);
+				if (!delivered && alertKey) {
+					if (sentAlerts.get(alertKey) === now) sentAlerts.delete(alertKey);
+					await deleteEdgeKey(ALERT_CACHE_NAMESPACE, alertKey);
+				}
 			})(),
 		);
 	};
